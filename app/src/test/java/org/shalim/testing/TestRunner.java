@@ -36,6 +36,10 @@ public final class TestRunner {
         "org.shalim.trust.TrustPrimitivesTest",
         "org.shalim.hub.ProvisionalStatusTest",
         "org.shalim.trust.AuthenticationFlowTest",
+        "org.shalim.trust.BondsTest",
+        "org.shalim.trust.TrustStateTest",
+        "org.shalim.discovery.DiscoveryTest",
+        "org.shalim.hub.DivergenceAndSessionsTest",
     };
 
     private TestRunner() {

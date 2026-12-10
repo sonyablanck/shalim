@@ -183,4 +183,36 @@ public class DifferenceScore {
     public boolean isScoreable() {
         return scoreable;
     }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    static void write(org.shalim.transport.Wire.Writer w, DifferenceScore d) {
+        TrustWire.en(w, d.source);
+        w.string(d.probeId).string(d.runId).string(d.peerKeyFingerprint);
+        TrustWire.en(w, d.intent);
+        TrustWire.f32(w, d.magnitude);
+        w.bool(d.decisionDiffers);
+        TrustWire.f32(w, d.categoryDivergence);
+        TrustWire.f32(w, d.confidenceDivergence);
+        TrustWire.f32(w, d.wordingDivergence);
+        w.bool(d.peerMetExpectation).bool(d.localMetExpectation).bool(d.scoreable);
+    }
+
+    static DifferenceScore read(org.shalim.transport.Wire.Reader r) {
+        DifferenceScore d = new DifferenceScore();
+        d.source = TrustWire.en(r, Source.class);
+        d.probeId = r.string(TrustWire.MAX);
+        d.runId = r.string(TrustWire.MAX);
+        d.peerKeyFingerprint = r.string(TrustWire.MAX);
+        d.intent = TrustWire.en(r, TrustProbe.Intent.class);
+        d.magnitude = TrustWire.f32(r);
+        d.decisionDiffers = r.bool();
+        d.categoryDivergence = TrustWire.f32(r);
+        d.confidenceDivergence = TrustWire.f32(r);
+        d.wordingDivergence = TrustWire.f32(r);
+        d.peerMetExpectation = r.bool();
+        d.localMetExpectation = r.bool();
+        d.scoreable = r.bool();
+        return d;
+    }
 }

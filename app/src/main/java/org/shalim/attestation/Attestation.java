@@ -71,7 +71,7 @@ public class Attestation {
      * and a proof issued a minute "in the future" by a fast hub clock should
      * not bounce.
      */
-    public static final java.time.Duration MAX_CLOCK_SKEW = java.time.Duration.ofMinutes(5);
+    public static final java.time.Duration MAX_CLOCK_SKEW = org.shalim.trust.ClockTolerance.SIGNED_TIMESTAMP_SKEW;
 
     public Attestation() {
     }

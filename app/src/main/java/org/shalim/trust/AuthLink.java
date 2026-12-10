@@ -403,4 +403,57 @@ public class AuthLink {
     public boolean isUnderAppeal() {
         return underAppeal;
     }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    /** Everything, including the nonce secret: the trust snapshot is stored encrypted, never sent. */
+    static void write(org.shalim.transport.Wire.Writer w, AuthLink l) {
+        w.string(l.linkId).string(l.authenticatorKeyFingerprint).string(l.subjectKeyFingerprint)
+                .string(l.probingAdminUserId).string(l.linkPseudonym);
+        TrustWire.en(w, l.mode);
+        TrustWire.en(w, l.eligibility);
+        w.bytes(l.nonceSecret).bytes(l.nonceCommitment);
+        TrustWire.date(w, l.nonceChainStart);
+        TrustWire.en(w, l.state);
+        w.instant(l.establishedAt).instant(l.lastPassedAt).instant(l.stateChangedAt).string(l.revocationId)
+                .instant(l.eligibilityCheckedAt).bool(l.underAppeal).bytes(l.subjectPublicKey)
+                .bytes(l.authenticatorPublicKey).bytes(l.authenticatorEncryptionKey);
+        TrustWire.statement(w, l.latestStatement);
+        w.instant(l.lastEvidenceAt).u64(l.fortnightIndex).u32(l.realScoredThisFortnight).u64(l.openedReal)
+                .u64(l.openedTotal);
+    }
+
+    static AuthLink read(org.shalim.transport.Wire.Reader r) {
+        AuthLink l = new AuthLink();
+        l.linkId = r.string(TrustWire.MAX);
+        l.authenticatorKeyFingerprint = r.string(TrustWire.MAX);
+        l.subjectKeyFingerprint = r.string(TrustWire.MAX);
+        l.probingAdminUserId = r.string(TrustWire.MAX);
+        l.linkPseudonym = r.string(TrustWire.MAX);
+        l.mode = TrustWire.en(r, AuditSchedule.Mode.class);
+        l.eligibility = TrustWire.en(r, ProberEligibility.Result.class);
+        l.nonceSecret = r.bytes(TrustWire.MAX);
+        l.nonceCommitment = r.bytes(TrustWire.MAX);
+        l.nonceChainStart = TrustWire.date(r);
+        l.state = TrustWire.en(r, State.class);
+        l.establishedAt = r.instant();
+        l.lastPassedAt = r.instant();
+        l.stateChangedAt = r.instant();
+        l.revocationId = r.string(TrustWire.MAX);
+        l.eligibilityCheckedAt = r.instant();
+        l.underAppeal = r.bool();
+        l.subjectPublicKey = r.bytes(TrustWire.MAX);
+        l.authenticatorPublicKey = r.bytes(TrustWire.MAX);
+        l.authenticatorEncryptionKey = r.bytes(TrustWire.MAX);
+        l.latestStatement = TrustWire.statement(r);
+        l.lastEvidenceAt = r.instant();
+        l.fortnightIndex = r.u64();
+        l.realScoredThisFortnight = (int) r.u32();
+        l.openedReal = r.u64();
+        l.openedTotal = r.u64();
+        if (l.state == null || l.authenticatorKeyFingerprint == null || l.subjectKeyFingerprint == null) {
+            throw new org.shalim.transport.Wire.WireException("incomplete link");
+        }
+        return l;
+    }
 }

@@ -1,243 +1,318 @@
 package org.shalim.discovery;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.shalim.ml.CensorEngine;
+import org.shalim.trust.RingSignatureScheme;
+import org.shalim.trust.TrustRoots;
+import org.shalim.trust.VerificationProof;
+import org.shalim.trust.VerifiedSet;
+import org.shalim.trust.VerifierRing;
+import org.shalim.trust.Vouching;
 
 /**
- * The discovery landing page: hubs near you, and roughly what each one is for.
+ * The cards this device holds, and hub search over them. Everything runs on
+ * the device; no hub is ever asked anything, and a hub filtered out is shown
+ * nothing and told nothing.
  *
- * <p>This is the front door. Someone who has never heard of Shalim opens it,
- * sees that there is a makerspace twenty minutes away that does bike repair and
- * a library down the road with a seed collection, and can walk into either
- * without telling anyone anything. That is the point of the whole application,
- * and it is worth stating plainly that a hub nobody can find is a hub that
- * helps nobody.
+ * <h2>Search levels (decided 10 December 2026)</h2>
+ * <ul>
+ *   <li>The searcher picks a trust level from 1 to 5, where 5 means five or
+ *       more. Default {@link #DEFAULT_LEVEL} (2).</li>
+ *   <li>A hub appears at level <i>n</i> if at least <i>n</i> verified hubs
+ *       check it, as this device counts them ({@link VerifiedSet}).</li>
+ *   <li>Level 1 is allowed but labelled weak: one hub's word.</li>
+ *   <li>Trust roots, the founding hubs, appear at every level, as such.</li>
+ *   <li>There is no level 0. A hub nobody verified has checked — new, never
+ *       checked, or every checker gone — never appears in search, so a group
+ *       no other hub will vouch for cannot use Shalim to be found. It can
+ *       still be reached by its poster code ({@link #byPosterCode}).</li>
+ *   <li>A hub with no map point (unlisted) never appears in search.</li>
+ * </ul>
  *
- * <h2>Two things are exposed here, and they belong to different people</h2>
- *
- * <p><strong>The hubs' location</strong>, which each hub controls through
- * {@link org.shalim.hub.HubLocation.Precision} and which is redacted at source.
- * A hub that does not want to be found sets {@code UNLISTED} and does not
- * appear. This is a community's decision about itself, taken by its admins and
- * disclosed to its members.
- *
- * <p><strong>The searcher's location</strong>, which is nobody's decision but
- * theirs, and which they have not consented to sharing with anyone merely by
- * wondering what is nearby. This is the more dangerous of the two and the
- * easier to leak, because a conventional implementation leaks it by default:
- * send coordinates to a service, receive nearby results. Shalim cannot do that.
- * There is no service to send them to, and if there were, the request log would
- * be a record of who was looking for a mutual aid group and from where.
- *
- * <p>So the search runs entirely on the searcher's device, against hub cards
- * already replicated by ordinary sync. No coordinate leaves the phone.
- * {@link #search} takes a latitude and longitude and returns cards; it makes no
- * network call, and it cannot, because the class has no transport. A hub is
- * never told it was found, never told who was looking, and never told anyone
- * searched at all.
- *
- * <h2>What is still leaked, and to whom</h2>
- *
- * <p>The device holds a set of hub cards, which is a list of communities in the
- * area. On a seized phone that is a real disclosure, and pretending otherwise
- * would be dishonest — but it is the same list anyone could assemble by walking
- * around, and it says nothing about which of them the owner uses. Cards are
- * pruned on the log's retention schedule and cleared by the panic wipe for that
- * reason.
+ * <h2>Holding cards</h2>
+ * <p>Newest card per hub; at most {@link #MAX_CARDS}, nearest kept first
+ * when a home point is set. Proofs are held as received and decoded when
+ * counted, so a proof that arrives before the cards of its ring is not lost.
+ * Cards are pruned after {@link #RETENTION}.
  */
-public class HubDirectory {
+public final class HubDirectory implements Vouching.VerifierDirectory {
+
+    public static final int DEFAULT_LEVEL = 2;
+    public static final int MIN_LEVEL = 1;
+    public static final int MAX_LEVEL = 5;
+    public static final int MAX_CARDS = 5_000;
+    public static final int MAX_PROOFS_PER_HUB = 32;
+    public static final Duration RETENTION = Duration.ofDays(14);
+    /** Default radius: 20 miles. Clamped to 160. */
+    public static final double DEFAULT_RADIUS_METRES = 32_187;
+    public static final double MAX_RADIUS_METRES = 257_495;
+
+    private final RingSignatureScheme scheme;
+    private final CensorEngine censor;
+    private TrustRoots roots;
+    private final Map<String, HubCard> cards = new LinkedHashMap<>();
+    private final Map<String, List<byte[]>> rawProofs = new HashMap<>(); // subject fp -> items
+    private VerifiedSet cached;
+    private Instant cachedAt;
 
     /**
-     * Default search radius. Ten kilometres is a deliberate compromise: far
-     * enough to reach the next town on a bike, close enough that the results
-     * are places someone might actually turn up to, and the whole design rests
-     * on turning up.
+     * @param roots  the verified root list from this release; may be replaced by a newer one
+     * @param scheme the ring scheme; null means no proof is ever counted (fail closed)
+     * @param censor this device's own TinyCensor, which re-screens every card
      */
-    public static final int DEFAULT_RADIUS_METRES = 10_000;
+    public HubDirectory(TrustRoots roots, RingSignatureScheme scheme, CensorEngine censor) {
+        this.roots = roots;
+        this.scheme = scheme;
+        this.censor = censor;
+    }
+
+    /** Installs a newer root list. An older or equal version is ignored. */
+    public synchronized boolean updateRoots(TrustRoots newer) {
+        if (newer == null || (roots != null && newer.getVersion() <= roots.getVersion())) {
+            return false;
+        }
+        roots = newer;
+        cached = null;
+        return true;
+    }
+
+    // --- receiving gossip ----------------------------------------------------
+
+    /** Takes one gossiped item: a core card or a proof. True if kept. */
+    public synchronized boolean accept(byte[] item, Instant now) {
+        return switch (CardGossip.kindOf(item)) {
+            case CardGossip.KIND_CORE -> acceptCard(HubCard.received(item, censor, now), now);
+            case CardGossip.KIND_PROOF -> acceptProofItem(item);
+            default -> false;
+        };
+    }
+
+    private boolean acceptCard(HubCard card, Instant now) {
+        if (card == null || card.getIssuedAt().plus(RETENTION).isBefore(now)) {
+            return false;
+        }
+        HubCard held = cards.get(card.getIssuerKeyFingerprint());
+        if (held != null && !card.getIssuedAt().isAfter(held.getIssuedAt())) {
+            return false;
+        }
+        cards.put(card.getIssuerKeyFingerprint(), card);
+        if (cards.size() > MAX_CARDS) {
+            String oldest = cards.values().stream().min(Comparator.comparing(HubCard::getIssuedAt))
+                    .map(HubCard::getIssuerKeyFingerprint).orElse(null);
+            cards.remove(oldest);
+            rawProofs.remove(oldest);
+        }
+        cached = null;
+        return true;
+    }
+
+    private boolean acceptProofItem(byte[] item) {
+        if (item.length < 33 || item.length > HubCard.MAX_ENCODED_BYTES) {
+            return false;
+        }
+        String subject = org.shalim.crypto.Bytes.hex(java.util.Arrays.copyOfRange(item, 1, 33));
+        List<byte[]> list = rawProofs.computeIfAbsent(subject, k -> new ArrayList<>());
+        for (byte[] held : list) {
+            if (java.util.Arrays.equals(held, item)) {
+                return false;
+            }
+        }
+        if (list.size() >= MAX_PROOFS_PER_HUB) {
+            list.remove(0); // oldest first; expired ones are dropped on prune anyway
+        }
+        list.add(item.clone());
+        cached = null;
+        return true;
+    }
+
+    /** Drops cards past retention, and proofs no longer current or about no held card. */
+    public synchronized void prune(Instant now) {
+        cards.values().removeIf(c -> c.getIssuedAt().plus(RETENTION).isBefore(now));
+        rawProofs.keySet().retainAll(cards.keySet());
+        for (List<byte[]> list : rawProofs.values()) {
+            list.removeIf(item -> {
+                VerificationProof p = CardGossip.decodeProof(item, this::expand);
+                return p != null && !p.isCurrent(now);
+            });
+        }
+        cached = null;
+    }
+
+    private String expand(String prefixHex) {
+        String found = null;
+        for (String fp : cards.keySet()) {
+            if (fp.startsWith(prefixHex)) {
+                if (found != null) {
+                    return null; // ambiguous: not counted here
+                }
+                found = fp;
+            }
+        }
+        return found;
+    }
+
+    // --- verification ---------------------------------------------------------
+
+    /** The verified set over the cards held now. Recomputed when cards, proofs or the hour change. */
+    public synchronized VerifiedSet verified(Instant now) {
+        if (cached != null && cachedAt != null && !now.isBefore(cachedAt)
+                && now.isBefore(cachedAt.plus(Duration.ofHours(1)))) {
+            return cached;
+        }
+        List<VerifiedSet.Hub> hubs = new ArrayList<>();
+        for (HubCard c : cards.values()) {
+            List<VerificationProof> proofs = new ArrayList<>();
+            for (byte[] item : rawProofs.getOrDefault(c.getIssuerKeyFingerprint(), List.of())) {
+                VerificationProof p = CardGossip.decodeProof(item, this::expand);
+                if (p != null) {
+                    proofs.add(p);
+                }
+            }
+            hubs.add(new VerifiedSet.Hub(c.getIssuerKeyFingerprint(), c.getRingCommitment(),
+                    c.getLatitude() == null ? 0 : c.getLatitude(), c.getLongitude() == null ? 0 : c.getLongitude(),
+                    proofs));
+        }
+        cached = VerifiedSet.compute(hubs, roots, scheme, now);
+        cachedAt = now;
+        return cached;
+    }
+
+    @Override
+    public synchronized List<VerifierRing.Candidate> verifiedCandidates(Instant now) {
+        return verified(now).candidates().stream()
+                .filter(c -> cards.get(c.keyFingerprint()) != null && cards.get(c.keyFingerprint()).isListed())
+                .toList();
+    }
+
+    @Override
+    public synchronized VerifierRing.Candidate locate(String keyFingerprint, Instant now) {
+        HubCard c = cards.get(keyFingerprint);
+        if (c == null || !c.isListed()) {
+            return null;
+        }
+        return new VerifierRing.Candidate(keyFingerprint, c.getRingCommitment() == null ? new byte[32]
+                : c.getRingCommitment(), c.getLatitude(), c.getLongitude());
+    }
+
+    // --- search -------------------------------------------------------------
 
     /**
-     * Hardest cap on the radius. A search of the whole country is not
-     * discovery, it is enumeration — and a device holding every hub in Britain
-     * is a national map of organising, which is worth seizing a phone for.
+     * A search. {@code level} is clamped to 1..5; {@code skillIds} empty means
+     * any; {@code text} matches words in the name and description, all of
+     * them, ignoring case; null or blank means any.
      */
-    public static final int MAX_RADIUS_METRES = 25_000;
+    public record Query(double latitude, double longitude, double radiusMetres, int level, Set<Integer> skillIds,
+                        String text) {
+        public static Query near(double latitude, double longitude) {
+            return new Query(latitude, longitude, DEFAULT_RADIUS_METRES, DEFAULT_LEVEL, Set.of(), null);
+        }
 
-    /**
-     * Distances are rounded to this before display. An unrounded distance from
-     * a known point is a circle; three of them intersect at an address, and the
-     * searcher would be handing that to anyone who saw their screen.
-     */
-    public static final int DISTANCE_ROUNDING_METRES = 500;
+        public Query atLevel(int newLevel) {
+            return new Query(latitude, longitude, radiusMetres, newLevel, skillIds, text);
+        }
 
-    /**
-     * Minimum mutual authentications a hub needs to appear, as chosen by the
-     * searcher. Default {@link org.shalim.trust.WebOfTrust#DEFAULT_SEARCH_BONDS}
-     * (2); may be set from 1 to 5. Never 0: a hub nobody has checked, including
-     * one that checks others but is not checked back, does not appear in search
-     * at any setting. It can still be reached by a link or a code on a poster
-     * via {@link #cardFor}.
-     */
-    private int minBonds;
+        public Query withSkills(Set<Integer> ids) {
+            return new Query(latitude, longitude, radiusMetres, level, ids, text);
+        }
 
-    /** Cards replicated by ordinary sync. Never fetched in response to a search. */
-    private List<HubCard> cards;
+        public Query withText(String words) {
+            return new Query(latitude, longitude, radiusMetres, level, skillIds, words);
+        }
 
-    /** Cards past this are shown as possibly out of date, not silently trusted. */
-    private int cardRetentionDays;
-
-    public HubDirectory() {
-        // TODO: pseudo-code
+        public Query within(double metres) {
+            return new Query(latitude, longitude, metres, level, skillIds, text);
+        }
     }
 
-    public HubDirectory(List<HubCard> cards) {
-        // TODO: pseudo-code
+    /** One hub in the results, with what the searcher should be told about it. */
+    public record Result(HubCard card, double distanceMetres, int verifiedBy, boolean foundingHub, boolean weak,
+                         boolean possiblyOutOfDate) {
     }
 
-    // --- searching --------------------------------------------------------
+    public synchronized List<Result> search(Query q, Instant now) {
+        int level = Math.max(MIN_LEVEL, Math.min(MAX_LEVEL, q.level()));
+        double radius = Math.max(0, Math.min(MAX_RADIUS_METRES, q.radiusMetres()));
+        VerifiedSet v = verified(now);
+        List<String> words = words(q.text());
+        List<Result> out = new ArrayList<>();
+        for (HubCard c : cards.values()) {
+            if (!c.isListed()) {
+                continue;
+            }
+            double d = c.distanceMetres(q.latitude(), q.longitude());
+            if (d > radius) {
+                continue;
+            }
+            String fp = c.getIssuerKeyFingerprint();
+            boolean root = v.isRoot(fp);
+            int n = v.count(fp);
+            if (!root && n < level) {
+                continue;
+            }
+            if (q.skillIds() != null && !q.skillIds().isEmpty()
+                    && c.getSkillIds().stream().noneMatch(q.skillIds()::contains)) {
+                continue;
+            }
+            if (!words.isEmpty()) {
+                Set<String> have = new HashSet<>(words(c.getName() + " " + c.getDescription()));
+                if (!have.containsAll(words)) {
+                    continue;
+                }
+            }
+            out.add(new Result(c, d, n, root, !root && n == 1, c.isStale(now)));
+        }
+        // Nearest first in 1 km bands, then better checked, then name: distance
+        // matters most, and within a band the count decides.
+        out.sort(Comparator.comparingLong((Result r) -> (long) (r.distanceMetres() / 1000))
+                .thenComparing(r -> !r.foundingHub())
+                .thenComparingInt(r -> -r.verifiedBy())
+                .thenComparing(r -> r.card().getName()));
+        return out;
+    }
 
-    /**
-     * Hubs within {@code radiusMetres}, nearest first. Runs on-device against
-     * already-held cards; sends nothing, and could not send anything, because
-     * nothing here holds a transport.
-     */
-    public List<HubCard> search(double latitude, double longitude, int radiusMetres, Instant now) {
-        // PSEUDO-CODE
-        //
-        // 0. CLAMP THE BOND THRESHOLD
-        //    minBonds = clamp(minBonds, WebOfTrust.MIN_SEARCH_BONDS,
-        //                               WebOfTrust.MAX_SEARCH_BONDS)
-        //       // Clamped, like the radius. 0 is not reachable from any setting.
-        //
-        // 1. CLAMP THE RADIUS
-        //    radiusMetres = min(radiusMetres, MAX_RADIUS_METRES)
-        //       // Clamped rather than refused: someone who asks for 200km gets
-        //       // 25km of results, not an error telling them the app is broken.
-        //
-        // 2. FILTER TO LISTED HUBS
-        //    candidates = cards WHERE the hub is listed and isRenderable()
-        //       // Unlisted hubs have no map point and never reach here. There
-        //       // is no "show hidden hubs" option and must not be one.
-        //
-        // 2a. FILTER TO AUTHENTICATED HUBS
-        //    ring = issuer keys of all listed cards this device holds
-        //    candidates = candidates WHERE verifiedBondCount(ring, now) >= minBonds
-        //       // Verified here, on-device, against cards already held. No hub
-        //       // is asked. A hub filtered out is shown nothing and told nothing.
-        //
-        // 3. MEASURE LOCALLY
-        //    FOR EACH candidate
-        //       distance = haversine(searcher point, card's already-fuzzed point)
-        //          // Measured against the fuzzed point, not a real one — the
-        //          // device does not hold a real one. So distances are already
-        //          // approximate before rounding, which is the intended
-        //          // accumulation of error rather than a compounding bug.
-        //    DROP candidates beyond radiusMetres
-        //
-        // 4. ROUND BEFORE ANYTHING ELSE SEES IT
-        //    card.approximateDistanceMetres = round to DISTANCE_ROUNDING_METRES
-        //       // Rounded here, not at display. A precise value that exists
-        //       // anywhere in memory is a precise value that ends up in a log
-        //       // line, a crash report or a screenshot.
-        //
-        // 5. SORT AND CAP
-        //    sort by rounded distance, then by name for stable ties
-        //       // Ties broken by name, never by member count or activity —
-        //       // ranking by size would make the busiest hubs the most visible
-        //       // and the smallest ones invisible, and small hubs are the ones
-        //       // that need walk-ins most.
-        //    cap the result set
-        //
-        // 6. MARK STALE CARDS
-        //    FOR EACH card older than cardRetentionDays -> mark possibly out of
-        //    date rather than dropping it
-        //       // A hub that has not synced in a fortnight is usually a hub in
-        //       // a blackout, which is exactly when someone needs to know it is
-        //       // there and where its door is.
-        //
-        // 7. RETURN cards
-        //    // No network call has been made and no coordinate has left this
-        //    // device. Nothing is logged: a local history of what someone
-        //    // searched for is the same disclosure as a remote one, minus the
-        //    // subpoena.
-        return null;
+    private static List<String> words(String text) {
+        if (text == null || text.isBlank()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (String w : text.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
+            if (!w.isEmpty()) {
+                out.add(w);
+            }
+        }
+        return out;
     }
 
     /**
-     * Free-text search over hub skills, e.g. "bike repair". Matches only the
-     * published themes on cards already held — never a hub's member index,
-     * which is not this device's to read.
+     * A hub reached by poster code or link, verified or not. The one route in
+     * for a hub search will not show; whoever printed the poster vouches for
+     * it, not Shalim. Null if no held card has this code, or more than one.
      */
-    public List<HubCard> searchByTheme(String terms, double latitude, double longitude, Instant now) {
-        // PSEUDO-CODE
-        // results = search(latitude, longitude, DEFAULT_RADIUS_METRES, now)
-        //    // Same bond threshold, same rounding.
-        // RETURN results WHERE any theme label or taxonomyTerm matches terms
-        //    // Hub skills only. User skills are never on a card to match.
-        return null;
+    public synchronized HubCard byPosterCode(String code) {
+        if (code == null || code.length() < 16) {
+            return null;
+        }
+        String c = code.toLowerCase(Locale.ROOT);
+        List<HubCard> hits = cards.values().stream().filter(x -> x.posterCode().equals(c.substring(0, 16)))
+                .toList();
+        return hits.size() == 1 ? hits.get(0) : null;
     }
 
-    /** Sets the searcher's bond threshold. Clamped to 1..5. */
-    public void setMinBonds(int minBonds) {
-        // PSEUDO-CODE
-        // this.minBonds = clamp(minBonds, 1, 5)
+    public synchronized HubCard cardFor(String keyFingerprint) {
+        return cards.get(keyFingerprint);
     }
 
-    public int getMinBonds() {
-        return minBonds;
-    }
-
-    /**
-     * One card by hub id, for opening a hub from a link or a code on a poster.
-     * Not filtered by bonds: someone handed a poster has already been told the
-     * hub exists, and a new hub has to be reachable somehow while it has no
-     * bonds. The card is shown with a plain note that no other hub has
-     * checked it yet.
-     */
-    public HubCard cardFor(String hubId) {
-        // TODO: pseudo-code
-        return null;
-    }
-
-    // --- maintenance ------------------------------------------------------
-
-    /**
-     * Accepts a card learned during sync. Cards travel as ordinary replicated
-     * data and are not requested per-search, so holding one implies nothing
-     * about interest in that hub.
-     */
-    public boolean accept(HubCard card, Instant now) {
-        // PSEUDO-CODE
-        // IF NOT card.isRenderable() -> RETURN false
-        //    // Fails closed. A malformed card from a peer is dropped, not
-        //    // repaired: a card is a hub's own statement about itself, and
-        //    // filling in gaps on its behalf would publish something it did
-        //    // not say.
-        // replace any existing card for the same hubId
-        // RETURN true
-        return false;
-    }
-
-    /** Drops cards past retention. Expected to run, not optional. */
-    public int prune(org.shalim.hub.HubPolicy policy, Instant now) {
-        // TODO: pseudo-code
-        return 0;
-    }
-
-    /**
-     * Clears every card. Called by the duress path: a list of nearby
-     * communities on a seized phone is a list of places worth visiting.
-     */
-    public void wipe() {
-        // TODO: pseudo-code
-    }
-
-    // --- accessors --------------------------------------------------------
-
-    public List<HubCard> getCards() {
-        return cards;
-    }
-
-    public int getCardRetentionDays() {
-        return cardRetentionDays;
+    public synchronized int size() {
+        return cards.size();
     }
 }

@@ -1,164 +1,275 @@
 package org.shalim.discovery;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
+import org.shalim.crypto.Bytes;
+import org.shalim.crypto.Canonical;
+import org.shalim.crypto.Ed25519;
+import org.shalim.crypto.Fingerprints;
+import org.shalim.crypto.Signer;
+import org.shalim.ml.CensorEngine;
+import org.shalim.ml.Verdict;
+import org.shalim.transport.Wire;
 
 /**
- * What a stranger sees about one hub on the discovery page: roughly where it
- * is, roughly what it does, and how to turn up.
+ * A hub's public card: the signed core that strangers' devices gossip, and
+ * all that search ever shows. Fits one 511-byte frame.
  *
- * <p>This is the only surface in Shalim visible to someone with no membership
- * anywhere, which makes it the one place where a leak needs no account, no
- * query and no permission to exploit. Everything here is therefore built by
- * subtraction: the card starts from what a hub already displays on a poster in
- * its own window, and nothing is added unless it survives the question "what
- * does this tell someone hunting this community?"
- *
- * <p>What a card holds: a name, a public descriptor from
- * {@link org.shalim.hub.HubLocation#publicDescriptor()}, a fuzzed map point, an
- * approximate distance, opening hours, whether the premises are supervised and
- * publicly accessible, up to five {@link SkillTheme}s (hub skills, derived
- * from resources), and anonymised {@link org.shalim.trust.BondProof}s that let
- * search count the hub's mutual authentications.
- *
- * <p>What a card never holds, and what no future field may reintroduce:
+ * <h2>What is on it (decided 10 December 2026)</h2>
  * <ul>
- *   <li><strong>Member count.</strong> A small hub is a vulnerable hub, and a
- *       number that tells you which hubs are small is a targeting aid. It also
- *       makes hubs compete on size when they should compete on usefulness.</li>
- *   <li><strong>Any member, or anything attributable to one.</strong> No names,
- *       no ids, no user skills — themes are hub skills only. There is no member directory,
- *       and a discovery page that leaks one by inference is a directory.</li>
- *   <li><strong>Activity signals.</strong> Last seen, query volume, whether the
- *       hub is "busy" — all of them say whether a community is currently
- *       meeting, which is exactly what someone planning a raid wants.</li>
- *   <li><strong>Who authenticates whom.</strong> Bond proofs show <em>how
- *       many</em> listed hubs are mutually authenticated with this one, never
- *       which. No audit results, no revocations, no standing. This is a
- *       narrowing of an earlier rule that put no trust state on the card at
- *       all; the count is now required for search, and the README records
- *       what it leaks.</li>
- *   <li><strong>Exact coordinates.</strong> Only what the hub's declared
- *       {@link org.shalim.hub.HubLocation.Precision} permits.</li>
+ *   <li>Name, at most {@link #MAX_NAME_CHARS} characters.</li>
+ *   <li>A description of at most {@link #MAX_DESCRIPTION_CHARS} characters
+ *       ({@link #MAX_DESCRIPTION_BYTES} bytes, which binds for non-Latin
+ *       scripts), screened by TinyCensor at {@code HUB_PROFILE} when issued
+ *       <em>and again on every device that receives it</em>. A hub that
+ *       tampers with its own censor cannot slip a description past everyone
+ *       else's.</li>
+ *   <li>Up to three skills, as {@link SkillTaxonomy} ids ({@link CardSkills}).</li>
+ *   <li>Whether the admins take onboarding-meeting requests, and the key to
+ *       seal them to ({@link OnboardingRequest}).</li>
+ *   <li>A map point rounded to two decimal places (about 1.1 km), however
+ *       precisely the hub itself is located. None for an unlisted hub, which
+ *       never appears in search but can still be reached by poster code.</li>
+ *   <li>The hub's ring commitment, so it can stand in rings once verified.</li>
+ *   <li>Its creation date and the card's issue time.</li>
  * </ul>
+ *
+ * <p><strong>Not on it:</strong> the street address (sent only to someone
+ * whose onboarding request an admin accepts), any website (a URL and the page
+ * behind it would both need vetting, and a link is a phishing route), any
+ * member, and any record of who checks the hub. Verification proofs travel
+ * separately ({@link CardGossip}); they authenticate themselves, so the core
+ * need not reference them, and the core stays unchanged while they refresh
+ * every three days.
  */
-public class HubCard {
+public final class HubCard {
 
-    /** Themes shown per card. Five, per the design; fewer when the floor bites. */
-    public static final int MAX_THEMES = 5;
+    public static final int MAX_NAME_CHARS = 40;
+    public static final int MAX_NAME_BYTES = 80;
+    public static final int MAX_DESCRIPTION_CHARS = 150;
+    public static final int MAX_DESCRIPTION_BYTES = 240;
+    /** A card frame carries 512 bytes less the one-byte message type. */
+    public static final int MAX_ENCODED_BYTES = 511;
+    /** Shown as possibly out of date after this; the hub re-issues daily. */
+    public static final Duration STALE_AFTER = Duration.ofDays(3);
+    private static final Duration FUTURE_SKEW = Duration.ofMinutes(10);
+    private static final int VERSION = 1;
 
-    private String hubId;
-    private String name;
+    private final byte[] issuerPublicKey;
+    private final String issuerKeyFingerprint;
+    private final byte[] onboardingKey;
+    private final byte[] ringCommitment;
+    private final String name;
+    private final String description;
+    private final List<Integer> skillIds;
+    private final Double latitude;
+    private final Double longitude;
+    private final LocalDate createdOn;
+    private final Instant issuedAt;
+    private final boolean acceptsOnboarding;
+    private final byte[] signature;
 
-    /** One line about the hub, written by its admins and screened at HUB_PROFILE. */
-    private String description;
-
-    /** Redacted at source by {@link org.shalim.hub.HubLocation#publicDescriptor()}. */
-    private String locationDescriptor;
-
-    /** Fuzzed to the hub's declared precision. Null for an unlisted hub. */
-    private Double mapLatitude;
-    private Double mapLongitude;
-
-    /**
-     * Metres from the searcher, computed on the searcher's own device. Rounded
-     * hard — see {@link HubDirectory#search} — because a precise distance from
-     * a known point is a coordinate, and three of them are an address.
-     */
-    private int approximateDistanceMetres;
-
-    private String openingHours;
-
-    private boolean supervised;
-    private boolean publiclyAccessible;
-
-    /** Up to {@link #MAX_THEMES}, each already past {@link SkillTheme#isPublishable()}. */
-    private List<SkillTheme> themes;
-
-    /** Hub's issuer key fingerprint; what bond proofs and the ring refer to. */
-    private String issuerKeyFingerprint;
-
-    /** Anonymised proofs of current mutual authentications. */
-    private List<org.shalim.trust.BondProof> bondProofs;
-
-    /**
-     * Whether walk-ins can get guest access by joining the hub's network. The
-     * single most useful thing on the card: it is the answer to "can I just
-     * turn up?", and turning up is how someone joins without identifying
-     * themselves to anything.
-     */
-    private boolean acceptsWalkIns;
-
-    /**
-     * Whether this card was built without a model — themes fall back to
-     * keyword clustering, which is cruder and clusters worse. Marked so nobody
-     * reads a thin card as a thin hub, in keeping with the rest of the design.
-     */
-    private boolean degraded;
-
-    public HubCard() {
-        // TODO: pseudo-code
+    private HubCard(byte[] issuerPublicKey, byte[] onboardingKey, byte[] ringCommitment, String name,
+                    String description, List<Integer> skillIds, Double latitude, Double longitude,
+                    LocalDate createdOn, Instant issuedAt, boolean acceptsOnboarding, byte[] signature) {
+        this.issuerPublicKey = issuerPublicKey.clone();
+        this.issuerKeyFingerprint = Fingerprints.signingKey(issuerPublicKey);
+        this.onboardingKey = onboardingKey == null ? null : onboardingKey.clone();
+        this.ringCommitment = ringCommitment == null ? null : ringCommitment.clone();
+        this.name = name;
+        this.description = description;
+        this.skillIds = List.copyOf(skillIds);
+        this.latitude = latitude;
+        this.longitude = longitude;
+        this.createdOn = createdOn;
+        this.issuedAt = issuedAt;
+        this.acceptsOnboarding = acceptsOnboarding;
+        this.signature = signature;
     }
 
-    public HubCard(String hubId, String name, String locationDescriptor) {
-        // TODO: pseudo-code
+    /** What a hub puts on its card. */
+    public record Content(String name, String description, List<Integer> skillIds, Double latitude,
+                          Double longitude, LocalDate createdOn, boolean acceptsOnboarding, byte[] onboardingKey,
+                          byte[] ringCommitment) {
     }
 
     /**
-     * Whether this card is safe to render. Fails closed on every count: a card
-     * that cannot be built correctly is omitted from results rather than shown
-     * with gaps, because a partially-redacted card invites the reader to guess
-     * at the rest.
+     * Issues a card signed by the hub key. Null if a field is out of bounds or
+     * TinyCensor does not allow the name and description.
      */
-    public boolean isRenderable() {
-        // PSEUDO-CODE
-        // RETURN name non-blank
-        //    AND locationDescriptor != null      // null means UNLISTED: not on the map
-        //    AND description screened at HUB_PROFILE
-        //    AND themes ALL satisfy isPublishable()
-        //        // Not "filter the bad ones out" — if a theme that should not
-        //        // be here got this far, the pipeline that built the card is
-        //        // wrong and the rest of it should not be trusted either.
-        return false;
+    public static HubCard issue(Signer hubKey, Content c, CensorEngine censor, Instant now) {
+        if (hubKey == null || c == null || !withinBounds(c.name(), c.description(), c.skillIds())
+                || !screened(censor, c.name(), c.description()) || c.createdOn() == null
+                || (c.acceptsOnboarding() && (c.onboardingKey() == null || c.onboardingKey().length != 32))
+                || (c.ringCommitment() != null && c.ringCommitment().length != 32)) {
+            return null;
+        }
+        Double lat = c.latitude() == null || c.longitude() == null ? null : round2(c.latitude());
+        Double lon = lat == null ? null : round2(c.longitude());
+        HubCard unsigned = new HubCard(hubKey.publicKey(), c.acceptsOnboarding() ? c.onboardingKey() : null,
+                c.ringCommitment(), c.name().strip(), c.description() == null ? "" : c.description().strip(),
+                c.skillIds(), lat, lon, c.createdOn(), now, c.acceptsOnboarding(), null);
+        HubCard card = new HubCard(unsigned.issuerPublicKey, unsigned.onboardingKey, unsigned.ringCommitment,
+                unsigned.name, unsigned.description, unsigned.skillIds, lat, lon, unsigned.createdOn, now,
+                unsigned.acceptsOnboarding, hubKey.sign(unsigned.payload()));
+        return card.encode().length <= MAX_ENCODED_BYTES ? card : null;
+    }
+
+    private static Double round2(double v) {
+        return java.math.BigDecimal.valueOf(v).setScale(2, java.math.RoundingMode.HALF_EVEN).doubleValue();
+    }
+
+    private static boolean withinBounds(String name, String description, List<Integer> skillIds) {
+        if (name == null || name.isBlank() || name.strip().codePointCount(0, name.strip().length()) > MAX_NAME_CHARS
+                || name.strip().getBytes(StandardCharsets.UTF_8).length > MAX_NAME_BYTES) {
+            return false;
+        }
+        String d = description == null ? "" : description.strip();
+        if (d.codePointCount(0, d.length()) > MAX_DESCRIPTION_CHARS
+                || d.getBytes(StandardCharsets.UTF_8).length > MAX_DESCRIPTION_BYTES) {
+            return false;
+        }
+        if (skillIds == null || skillIds.size() > CardSkills.MAX_ON_CARD
+                || skillIds.stream().anyMatch(id -> id == null || SkillTaxonomy.byId(id) == null)
+                || new java.util.HashSet<>(skillIds).size() != skillIds.size()) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Name and description must both be allowed outright. Anything held for review is not shown to strangers. */
+    static boolean screened(CensorEngine censor, String name, String description) {
+        if (censor == null) {
+            return false; // no censor, no card: fail closed
+        }
+        Verdict n = censor.assess(name, CensorEngine.Surface.HUB_PROFILE);
+        if (n == null || n.getDecision() != CensorEngine.Decision.ALLOW) {
+            return false;
+        }
+        if (description == null || description.isBlank()) {
+            return true;
+        }
+        Verdict d = censor.assess(description, CensorEngine.Surface.HUB_PROFILE);
+        return d != null && d.getDecision() == CensorEngine.Decision.ALLOW;
+    }
+
+    private byte[] payload() {
+        Canonical c = Canonical.of("shalim.card.v1").bytes(issuerPublicKey).bytes(onboardingKey)
+                .bytes(ringCommitment).string(name).string(description);
+        skillIds.forEach(id -> c.u64(id));
+        return c.string(latitude == null ? "-" : latitude + "," + longitude).u64(createdOn.toEpochDay())
+                .instant(issuedAt).bool(acceptsOnboarding).encode();
+    }
+
+    // --- wire -------------------------------------------------------------
+
+    public byte[] encode() {
+        Wire.Writer w = Wire.writer().u8(CardGossip.KIND_CORE).u8(VERSION).fixed(issuerPublicKey, 32)
+                .small(onboardingKey).small(ringCommitment).smallString(name).smallString(description)
+                .u8(skillIds.size());
+        skillIds.forEach(w::u8);
+        w.bool(latitude != null);
+        if (latitude != null) {
+            w.u32(Math.round(latitude * 100) & 0xffffffffL).u32(Math.round(longitude * 100) & 0xffffffffL);
+        }
+        return w.u32(createdOn.toEpochDay()).instant(issuedAt).bool(acceptsOnboarding).small(signature).done();
     }
 
     /**
-     * Mutual authentications this device can verify, counted on-device against
-     * the ring of cards it holds. Distinct {@code linkTag}s only, so one peer
-     * cannot be counted twice. May differ between devices holding different
-     * card sets; that is accepted rather than resolved by asking anyone.
+     * Decodes a received card and checks its signature and bounds. Null if
+     * anything is wrong, it was issued in the future, or this device's own
+     * TinyCensor does not allow its name or description. Staleness is not a
+     * reason to refuse; see {@link #isStale}.
      */
-    public int verifiedBondCount(List<byte[]> ringIssuerKeys, java.time.Instant now) {
-        // PSEUDO-CODE
-        // valid = bondProofs WHERE subject == issuerKeyFingerprint
-        //                     AND verify(ringIssuerKeys, now)
-        // RETURN count of distinct linkTag IN valid
-        return 0;
+    public static HubCard received(byte[] bytes, CensorEngine censor, Instant now) {
+        try {
+            Wire.Reader r = Wire.reader(bytes);
+            if (r.u8() != CardGossip.KIND_CORE || r.u8() != VERSION || bytes.length > MAX_ENCODED_BYTES) {
+                return null;
+            }
+            byte[] pub = r.fixed(32);
+            byte[] onboarding = r.small();
+            byte[] commitment = r.small();
+            String name = r.smallString();
+            String description = r.smallString();
+            int n = r.u8();
+            if (n > CardSkills.MAX_ON_CARD) {
+                return null;
+            }
+            List<Integer> skills = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                skills.add(r.u8());
+            }
+            Double lat = null;
+            Double lon = null;
+            if (r.bool()) {
+                lat = ((int) r.u32()) / 100.0;
+                lon = ((int) r.u32()) / 100.0;
+                if (Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+                    return null;
+                }
+            }
+            LocalDate created = LocalDate.ofEpochDay(r.u32());
+            Instant issued = r.instant();
+            boolean onboard = r.bool();
+            byte[] sig = r.small();
+            r.end();
+            if (sig == null || issued == null || issued.isAfter(now.plus(FUTURE_SKEW))
+                    || !withinBounds(name, description, skills)
+                    || (onboard != (onboarding != null)) || (onboarding != null && onboarding.length != 32)
+                    || (commitment != null && commitment.length != 32)) {
+                return null;
+            }
+            HubCard card = new HubCard(pub, onboarding, commitment, name, description, skills, lat, lon, created,
+                    issued, onboard, sig);
+            if (!Ed25519.verify(pub, card.payload(), sig) || !screened(censor, name, description)) {
+                return null;
+            }
+            return card;
+        } catch (Wire.WireException | IllegalArgumentException | java.time.DateTimeException e) {
+            return null;
+        }
     }
 
-    /**
-     * How to approach this hub, in the order the design prefers. Walk-in first,
-     * deliberately: it is the only route that requires no account, no
-     * attestation and no disclosure to anyone, and a discovery page that pushed
-     * people toward registering first would undo that.
-     */
-    public List<String> waysIn() {
-        // PSEUDO-CODE
-        // IF acceptsWalkIns
-        //    "Turn up during opening hours and join the hub's Wi-Fi"
-        //       // Guest privileges from presence alone. No identity required,
-        //       // and it lapses when they leave.
-        // "Ask a member to invite you"
-        // // Never a contact address, phone number or e-mail. Those are the
-        // // off-app channels the rest of the design works to avoid, and a
-        // // public page listing them for every hub would be a directory of
-        // // organisers' contact details.
-        return null;
+    // --- reading ----------------------------------------------------------
+
+    public boolean isStale(Instant now) {
+        return issuedAt.plus(STALE_AFTER).isBefore(now);
     }
 
-    // --- accessors --------------------------------------------------------
+    /** Whether it can appear in search at all: it has a map point. */
+    public boolean isListed() {
+        return latitude != null;
+    }
 
-    public String getHubId() {
-        return hubId;
+    public double distanceMetres(double fromLatitude, double fromLongitude) {
+        return latitude == null ? Double.POSITIVE_INFINITY
+                : org.shalim.hub.HubLocation.haversineMetres(fromLatitude, fromLongitude, latitude, longitude);
+    }
+
+    /** Short code for posters and links: the first 16 hex digits of the hub key fingerprint. */
+    public String posterCode() {
+        return issuerKeyFingerprint.substring(0, 16);
+    }
+
+    public String getIssuerKeyFingerprint() {
+        return issuerKeyFingerprint;
+    }
+
+    public byte[] getIssuerPublicKey() {
+        return issuerPublicKey.clone();
+    }
+
+    public byte[] getOnboardingKey() {
+        return onboardingKey == null ? null : onboardingKey.clone();
+    }
+
+    public byte[] getRingCommitment() {
+        return ringCommitment == null ? null : ringCommitment.clone();
     }
 
     public String getName() {
@@ -169,51 +280,32 @@ public class HubCard {
         return description;
     }
 
-    public String getLocationDescriptor() {
-        return locationDescriptor;
+    public List<Integer> getSkillIds() {
+        return skillIds;
     }
 
-    public Double getMapLatitude() {
-        return mapLatitude;
+    public Double getLatitude() {
+        return latitude;
     }
 
-    public Double getMapLongitude() {
-        return mapLongitude;
+    public Double getLongitude() {
+        return longitude;
     }
 
-    public int getApproximateDistanceMetres() {
-        return approximateDistanceMetres;
+    public LocalDate getCreatedOn() {
+        return createdOn;
     }
 
-    public String getOpeningHours() {
-        return openingHours;
+    public Instant getIssuedAt() {
+        return issuedAt;
     }
 
-    public boolean isSupervised() {
-        return supervised;
+    public boolean acceptsOnboarding() {
+        return acceptsOnboarding;
     }
 
-    public boolean isPubliclyAccessible() {
-        return publiclyAccessible;
-    }
-
-    public List<SkillTheme> getThemes() {
-        return themes;
-    }
-
-    public boolean isAcceptsWalkIns() {
-        return acceptsWalkIns;
-    }
-
-    public boolean isDegraded() {
-        return degraded;
-    }
-
-    public String getIssuerKeyFingerprint() {
-        return issuerKeyFingerprint;
-    }
-
-    public List<org.shalim.trust.BondProof> getBondProofs() {
-        return bondProofs;
+    @Override
+    public String toString() {
+        return "HubCard[" + name + ", " + Bytes.hex(issuerPublicKey).substring(0, 8) + "]";
     }
 }

@@ -35,19 +35,27 @@ public final class AuditResponder implements LinkPeer {
     private final AuditSchedule schedule;
     private final WebOfTrust web;
     private final Runnable onStandingChange;
+    private final BondExchange bonds;
+    private final Vouching vouching;
 
     private final Map<String, List<byte[]>> auditorDoubleBlinded = new HashMap<>();
-    private final Map<String, Integer> overlap = new HashMap<>();
+    private record Overlap(int shared, Instant at) {
+    }
+
+    private final Map<String, Overlap> overlap = new HashMap<>();
     private final Map<String, Pending> pending = new HashMap<>();
 
     AuditResponder(HubRuntime runtime, MemberCredentialIssuer issuer, NullifierRegistry registry,
-                   AuditSchedule schedule, WebOfTrust web, Runnable onStandingChange) {
+                   AuditSchedule schedule, WebOfTrust web, BondExchange bonds, Vouching vouching,
+                  Runnable onStandingChange) {
         this.runtime = runtime;
         this.issuer = issuer;
         this.registry = registry;
         this.schedule = schedule;
         this.web = web;
         this.onStandingChange = onStandingChange;
+        this.bonds = bonds;
+        this.vouching = vouching;
     }
 
     private Hub hub() {
@@ -80,13 +88,15 @@ public final class AuditResponder implements LinkPeer {
     public synchronized void overlapRound2(String auditorKeyFingerprint, List<byte[]> targetDoubleBlinded) {
         List<byte[]> theirs = auditorDoubleBlinded.remove(auditorKeyFingerprint);
         if (theirs != null) {
-            overlap.put(auditorKeyFingerprint, AdminOverlapCheck.intersectionSize(targetDoubleBlinded, theirs));
+            overlap.put(auditorKeyFingerprint, new Overlap(AdminOverlapCheck.intersectionSize(targetDoubleBlinded, theirs),
+                    runtime.now()));
         }
     }
 
     @Override
     public synchronized ProberEligibility.Result requestLink(LinkRequest request, Instant now) {
-        Integer shared = overlap.remove(request.auditorKeyFingerprint());
+        Integer shared = freshOverlap(request.auditorKeyFingerprint(), now);
+        overlap.remove(request.auditorKeyFingerprint());
         ProberEligibility.Result result;
         if (shared == null || request.proof() == null
                 || !request.auditorKeyFingerprint().equals(request.proof().getAuditingHubKeyFingerprint())
@@ -152,12 +162,30 @@ public final class AuditResponder implements LinkPeer {
                 || !proof.getLinkPseudonym().equals(link.getLinkPseudonym())) {
             return ProberEligibility.Result.NO_VALID_CREDENTIAL;
         }
-        ProberEligibility.Result r = check(proof, 0, now);
+        // Re-run daily (stage 5a): an admin of the auditing hub who has since
+        // become an admin here, or the reverse, ends the link today.
+        Integer shared = freshOverlap(auditorKeyFingerprint, now);
+        ProberEligibility.Result r = shared == null ? ProberEligibility.Result.NO_VALID_CREDENTIAL
+                : check(proof, shared, now);
         if (!ProberEligibility.permitsLink(r)) {
             runtime.log(HubLog.EventType.PROBER_REFUSED, null, auditorKeyFingerprint, r.name(), now);
             registry.release(proof.getProberPseudonym(), auditorKeyFingerprint);
         }
         return r;
+    }
+
+    /**
+     * The overlap count from a check run within the last hour. Null if none.
+     * Not consumed by a presentation, so a retransmitted presentation is
+     * answered the same way; the next day's run replaces it.
+     */
+    private Integer freshOverlap(String auditorKeyFingerprint, Instant now) {
+        Overlap o = overlap.get(auditorKeyFingerprint);
+        if (o == null || o.at().isBefore(now.minus(java.time.Duration.ofHours(1)))
+                || o.at().isAfter(now.plus(java.time.Duration.ofMinutes(10)))) {
+            return null;
+        }
+        return o.shared();
     }
 
     private ProberEligibility.Result check(EligibilityProof proof, int adminOverlap, Instant now) {
@@ -193,6 +221,9 @@ public final class AuditResponder implements LinkPeer {
         if (link == null || link.isRevoked() || link.getAuthenticatorEncryptionKey() == null) {
             return null;
         }
+        if (!ClockTolerance.replayDayAcceptable(day, LocalDate.ofInstant(now, ZoneOffset.UTC))) {
+            return null; // outside the days a daily or weekly run could ask for, with a day's skew
+        }
         if (dayNonce == null || !ReplayAuditor.verifyRevealedNonce(link.getNonceCommitment(), link.nonceChainStart(),
                 day, dayNonce)) {
             return null; // a nonce the auditor did not commit to opens nothing
@@ -222,6 +253,16 @@ public final class AuditResponder implements LinkPeer {
             onStandingChange.run();
         }
         return ok;
+    }
+
+    @Override
+    public AuthBond cosignBond(AuthBond proposal, Instant now) {
+        return bonds == null ? null : bonds.cosign(proposal, now);
+    }
+
+    @Override
+    public boolean deliverVerificationProof(VerificationProof proof, Instant now) {
+        return vouching != null && vouching.acceptProof(proof, now);
     }
 
     private List<String> ownAdmins() {

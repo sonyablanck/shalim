@@ -355,4 +355,55 @@ public class ReplayAuditor {
         }
         return org.shalim.crypto.HashChain.reveal(seed, AuthLink.NONCE_CHAIN_DAYS, start, day);
     }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    /** Heads seen, so equivocation is still caught after a restart, and findings not yet folded into a run. */
+    static void write(org.shalim.transport.Wire.Writer w, ReplayAuditor a) {
+        synchronized (a) {
+            w.u32(a.heads.size());
+            for (java.util.Map.Entry<String, java.util.TreeMap<LocalDate, CensorDecisionLog.SignedTreeHead>> e
+                    : new java.util.TreeMap<>(a.heads).entrySet()) {
+                w.string(e.getKey()).u32(e.getValue().size());
+                e.getValue().values().forEach(h -> TrustWire.head(w, h));
+            }
+            w.u32(a.pendingHeadFindings.size());
+            for (java.util.Map.Entry<String, List<AuditAnomaly>> e : new java.util.TreeMap<>(a.pendingHeadFindings)
+                    .entrySet()) {
+                w.string(e.getKey()).u32(e.getValue().size());
+                e.getValue().forEach(x -> AuditAnomaly.write(w, x));
+            }
+        }
+    }
+
+    static void readInto(org.shalim.transport.Wire.Reader r, ReplayAuditor a) {
+        synchronized (a) {
+            a.heads.clear();
+            int np = TrustWire.count(r);
+            for (int i = 0; i < np; i++) {
+                String peer = r.string(TrustWire.MAX);
+                java.util.TreeMap<LocalDate, CensorDecisionLog.SignedTreeHead> days = new java.util.TreeMap<>();
+                int nd = TrustWire.count(r);
+                for (int j = 0; j < nd; j++) {
+                    CensorDecisionLog.SignedTreeHead h = TrustWire.head(r);
+                    if (h == null || !peer.equals(h.getHubKeyFingerprint())) {
+                        throw new org.shalim.transport.Wire.WireException("head filed under the wrong peer");
+                    }
+                    days.put(h.getDay(), h);
+                }
+                a.heads.put(peer, days);
+            }
+            a.pendingHeadFindings.clear();
+            int nf = TrustWire.count(r);
+            for (int i = 0; i < nf; i++) {
+                String peer = r.string(TrustWire.MAX);
+                int n = TrustWire.count(r);
+                List<AuditAnomaly> list = new java.util.ArrayList<>();
+                for (int j = 0; j < n; j++) {
+                    list.add(AuditAnomaly.read(r));
+                }
+                a.pendingHeadFindings.put(peer, list);
+            }
+        }
+    }
 }

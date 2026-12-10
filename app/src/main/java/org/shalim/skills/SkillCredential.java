@@ -17,7 +17,7 @@ import java.util.List;
  *
  * <p>So the issuing hub signs with a ring signature over the issuer keys of
  * the hubs currently listed in search in its region (the same ring as
- * {@link org.shalim.trust.BondProof}). A receiving hub can check that an
+ * {@link org.shalim.trust.VerificationProof}). A receiving hub can check that an
  * authenticated, listed hub issued it, and cannot tell which. This also means
  * an unauthenticated hub cannot issue portable credentials at all — its key is
  * not in any ring — which stops a newly-minted hub farming skills for anyone.

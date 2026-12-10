@@ -103,9 +103,14 @@ public final class SyncServiceTest {
                     Hashing.sha256Hex("retuned"), "cpu-ref", "int8"));
             p.append(p.hubA, 4, "a");
             SyncService.SyncOutcome out = p.b.syncWith(p.peerOf(p.tb), p.hubB, SyncService.Job.FULL_SYNC);
-            Check.isTrue(out.hasCensorMismatch(), "mismatch flagged");
+            java.util.List<String> reported = new java.util.concurrent.CopyOnWriteArrayList<>();
+            p.b.onCensorDivergence((pin, endpoint) -> reported.add(pin));
+            SyncService.SyncOutcome again = p.b.syncWith(p.peerOf(p.tb), p.hubB, SyncService.Job.FULL_SYNC);
+            Check.isTrue(out.hasCensorMismatch() && again.hasCensorMismatch(), "mismatch flagged");
             Check.isFalse(out.isSucceeded(), "not a success");
             Check.equal(0, p.hubB.getLog().getEntries().size(), "nothing merged");
+            Check.equal(PIN.getArtefactHash(), reported.isEmpty() ? null : reported.get(0),
+                    "the replica's different pin is reported for the two-step quarantine (stage 5b)");
         } finally {
             p.close();
         }

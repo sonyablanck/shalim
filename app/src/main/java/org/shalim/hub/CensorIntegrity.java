@@ -21,7 +21,13 @@ public class CensorIntegrity {
         UNAVAILABLE,
         /** Hash differs from the pin. Assume tampering until shown otherwise. */
         MISMATCHED,
-        /** A peer advertised a different censor pin during sync. */
+        /**
+         * A replica advertised a different censor pin once. Admins are told;
+         * members are not restricted yet (decided 10 December 2026), because a
+         * single report may be a replica mid-update.
+         */
+        PEER_DIVERGENCE_REPORTED,
+        /** Confirmed: reported again at least an hour later, or by a second replica. */
         PEER_DIVERGENCE
     }
 
@@ -74,6 +80,32 @@ public class CensorIntegrity {
     }
 
     /** A replica advertised a different censor pin during sync. */
+    /** How long a first report waits for confirmation before it is forgotten. */
+    public static final java.time.Duration DIVERGENCE_CONFIRM_WINDOW = java.time.Duration.ofDays(7);
+    /** A second report from the same replica counts only this long after the first. */
+    public static final java.time.Duration DIVERGENCE_SAME_SOURCE_GAP = java.time.Duration.ofHours(1);
+
+    /** A first report: flag to admins, no restriction. */
+    public static CensorIntegrity peerDivergenceReported(String expected, String peerPin, String peerEndpointId,
+                                                         Instant now) {
+        return new CensorIntegrity(State.PEER_DIVERGENCE_REPORTED, now, expected, peerPin, peerEndpointId,
+                "A replica of this hub advertised a different censor during sync. Not yet confirmed.");
+    }
+
+    /**
+     * Whether a new report confirms this one: this is an unconfirmed report
+     * still in its window, and the new one comes from another replica or at
+     * least an hour later from the same one.
+     */
+    public boolean confirmedBy(String peerEndpointId, Instant now) {
+        if (state != State.PEER_DIVERGENCE_REPORTED || checkedAt == null
+                || now.isAfter(checkedAt.plus(DIVERGENCE_CONFIRM_WINDOW))) {
+            return false;
+        }
+        return !java.util.Objects.equals(detectedBy, peerEndpointId)
+                || !now.isBefore(checkedAt.plus(DIVERGENCE_SAME_SOURCE_GAP));
+    }
+
     public static CensorIntegrity peerDivergence(String expected, String peerPin, String peerEndpointId, Instant now) {
         return new CensorIntegrity(State.PEER_DIVERGENCE, now, expected, peerPin, peerEndpointId,
                 "A replica of this hub advertised a different censor during sync.");
@@ -82,8 +114,9 @@ public class CensorIntegrity {
     /**
      * Whether the hub should restrict members. UNAVAILABLE alone should not:
      * a member who has simply not downloaded the model yet is not suspect.
-     * PEER_DIVERGENCE does: a replica is running something else, and until
-     * someone looks it is not known which side was tampered with.
+     * Confirmed PEER_DIVERGENCE does: a replica is running something else,
+     * and until someone looks it is not known which side was tampered with.
+     * An unconfirmed report does not.
      */
     public boolean requiresRestriction() {
         return state == State.MISMATCHED || state == State.PEER_DIVERGENCE;

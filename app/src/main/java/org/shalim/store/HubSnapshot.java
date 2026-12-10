@@ -47,8 +47,9 @@ import org.shalim.transport.Wire;
  * release cannot silently change what a stored value means. On load, the hub
  * log's chain is verified, and a log that fails is refused as a whole.
  *
- * <p>Not stored: the audit schedule, links and bonds (stage 4), and
- * embeddings, which are rebuilt by {@code SkillsLayer.reindex}.
+ * <p>Not stored here: the audit schedule; trust state, which has its own
+ * record ({@link org.shalim.trust.TrustSnapshot}, stage 5a); and embeddings,
+ * which are rebuilt by {@code SkillsLayer.reindex}.
  */
 public final class HubSnapshot {
 

@@ -102,13 +102,15 @@ public final class AuthenticationFlowTest {
         LinkStatement forged = LinkStatement.issue(org.shalim.crypto.SoftwareSigner.generate(), link, t.now());
         Check.isFalse(inbound.applyStatement(forged, t.now()), "a statement not signed by the auditor is ignored");
         Check.equal(AuthLink.State.ACTIVE, inbound.getState(), "so nobody else can revoke a link");
-        // A bond needs both directions; here B's link back to A is simulated.
-        AuthLink back = new AuthLink(t.b.hubKey.fingerprint(), t.a.hubKey.fingerprint(), null,
-                AuditSchedule.Mode.FULL, t.now());
-        back.transition(AuthLink.State.ACTIVE, t.now(), null);
-        AuthBond bond = AuthBond.formIfMutual(link, back, t.now());
-        Check.notNull(bond, "mutual and counting: a bond forms");
-        Check.isFalse(bond.isCurrent(t.now()), "but not until both have signed");
+        // A bond needs both directions; A's own records show only one, so A will not propose.
+        Check.isNull(AuthBond.propose(t.a.hubKey, link, t.auditorA.getWeb().inboundFrom(t.b.hubKey.fingerprint()),
+                t.now()), "one direction: no bond proposed");
+        // A bond both sides have signed, as the exchange would produce (BondsTest runs the real one).
+        boolean aFirstKey = t.a.hubKey.fingerprint().compareTo(t.b.hubKey.fingerprint()) < 0;
+        AuthBond bond = AuthBond.received(null, aFirstKey ? t.a.hubKey.fingerprint() : t.b.hubKey.fingerprint(),
+                aFirstKey ? t.b.hubKey.fingerprint() : t.a.hubKey.fingerprint(), t.now(), t.now().plus(AuthBond.TTL),
+                null, null);
+        Check.isFalse(bond.isCurrent(t.now()), "not current until both have signed");
         bond.signAs(t.a.hubKey);
         bond.signAs(t.b.hubKey);
         Check.isTrue(bond.verify(bond.getKeyFingerprintA().equals(t.a.hubKey.fingerprint()) ? t.a.hubKey.publicKey()
@@ -225,6 +227,7 @@ public final class AuthenticationFlowTest {
         t.clock.advance(Duration.ofDays(1));
         t.refreshCredential();
         AuditResponder b = t.auditorB.getResponder();
+        t.overlapCheck(); // since stage 5a, a presentation must follow a fresh overlap check
         MemberCredential c = b.getIssuer().issue(t.a.admin.fingerprint(), t.b.hub.getRoster(), t.b.hubKey, t.today())
                 .holding(t.proberSecret);
         EligibilityProof first = c.presentEligibility(t.scheme, t.a.hubKey.fingerprint(), t.today(), 14, b.newChallenge());

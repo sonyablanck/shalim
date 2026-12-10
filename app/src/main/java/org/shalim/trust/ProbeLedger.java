@@ -307,4 +307,72 @@ public class ProbeLedger {
     public List<Entry> getEntries() {
         return entries;
     }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    /** Entries hold hashes, seeds and scores, never text, so the whole ledger is stored. */
+    static void write(org.shalim.transport.Wire.Writer w, ProbeLedger ledger) {
+        synchronized (ledger) {
+            w.string(ledger.ownerKeyFingerprint).u32(ledger.entries.size());
+            for (Entry e : ledger.entries) {
+                w.string(e.entryId).string(e.runId).string(e.probeId).string(e.probeTextHash).u64(e.generationSeed)
+                        .string(e.seedProbeId).string(e.generatorPinHash);
+                TrustWire.en(w, e.intent);
+                TrustWire.en(w, e.kind);
+                w.string(e.leafHash).string(e.headRootHash).string(e.targetKeyFingerprint);
+                TrustWire.en(w, e.decision);
+                TrustWire.f32(w, e.confidence);
+                TrustWire.f32(w, e.differenceMagnitude);
+                TrustWire.en(w, e.attribution);
+                w.instant(e.sentAt).instant(e.answeredAt);
+            }
+            w.u32(ledger.pinned.size());
+            for (java.util.Map.Entry<String, java.util.Set<String>> p : new java.util.TreeMap<>(ledger.pinned)
+                    .entrySet()) {
+                w.string(p.getKey());
+                TrustWire.strings(w, new java.util.ArrayList<>(new java.util.TreeSet<>(p.getValue())));
+            }
+            TrustWire.strings(w, new java.util.ArrayList<>(new java.util.TreeSet<>(ledger.underAppeal)));
+        }
+    }
+
+    static void readInto(org.shalim.transport.Wire.Reader r, ProbeLedger ledger) {
+        synchronized (ledger) {
+            String owner = r.string(TrustWire.MAX);
+            if (owner != null && ledger.ownerKeyFingerprint != null && !owner.equals(ledger.ownerKeyFingerprint)) {
+                throw new org.shalim.transport.Wire.WireException("ledger belongs to another hub");
+            }
+            ledger.entries.clear();
+            int n = TrustWire.count(r);
+            for (int i = 0; i < n; i++) {
+                Entry e = new Entry();
+                e.entryId = r.string(TrustWire.MAX);
+                e.runId = r.string(TrustWire.MAX);
+                e.probeId = r.string(TrustWire.MAX);
+                e.probeTextHash = r.string(TrustWire.MAX);
+                e.generationSeed = r.u64();
+                e.seedProbeId = r.string(TrustWire.MAX);
+                e.generatorPinHash = r.string(TrustWire.MAX);
+                e.intent = TrustWire.en(r, TrustProbe.Intent.class);
+                e.kind = TrustWire.en(r, AuditRun.Kind.class);
+                e.leafHash = r.string(TrustWire.MAX);
+                e.headRootHash = r.string(TrustWire.MAX);
+                e.targetKeyFingerprint = r.string(TrustWire.MAX);
+                e.decision = TrustWire.en(r, org.shalim.ml.CensorEngine.Decision.class);
+                e.confidence = TrustWire.f32(r);
+                e.differenceMagnitude = TrustWire.f32(r);
+                e.attribution = TrustWire.en(r, AuditAnomaly.Attribution.class);
+                e.sentAt = r.instant();
+                e.answeredAt = r.instant();
+                ledger.entries.add(e);
+            }
+            ledger.pinned.clear();
+            int np = TrustWire.count(r);
+            for (int i = 0; i < np; i++) {
+                ledger.pinned.put(r.string(TrustWire.MAX), new java.util.HashSet<>(TrustWire.strings(r)));
+            }
+            ledger.underAppeal.clear();
+            ledger.underAppeal.addAll(TrustWire.strings(r));
+        }
+    }
 }

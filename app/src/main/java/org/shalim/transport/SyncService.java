@@ -84,6 +84,13 @@ public class SyncService implements Transport.FrameListener {
          * LOG_DELTA's frame limit.
          */
         FULL_SYNC(4096, true, false, false),
+        /**
+         * Hub-to-hub calls: replay heads and openings, statements, bond
+         * exchange. Openings carry sealed question texts, so this needs Wi-Fi
+         * or cellular; HIGH_RISK hubs batch it weekly over sync that happens
+         * anyway. Not offered over Bluetooth mesh or LoRa.
+         */
+        PEER_CALL(4096, false, false, false),
         /** Model artefact download. Wi-Fi only; hundreds of megabytes. Not yet implemented. */
         MODEL_FETCH(65536, true, true, false);
 
@@ -111,6 +118,16 @@ public class SyncService implements Transport.FrameListener {
         }
     }
 
+    /**
+     * Answers hub-to-hub calls. Given the session's authenticated remote key
+     * fingerprint, so a handler never has to trust a key named inside the
+     * request. Returns the reply, or null for "no answer".
+     */
+    @FunctionalInterface
+    public interface PeerCallHandler {
+        byte[] handle(String remoteKeyFingerprint, byte[] request);
+    }
+
     /** Something delivered over a session: a meeting request, for now. */
     public record Delivery(Job job, byte[] payload) {
     }
@@ -121,7 +138,8 @@ public class SyncService implements Transport.FrameListener {
 
     private volatile Hub servedHub;
     private volatile org.shalim.ml.ModelPin censorPin;
-    private volatile Predicate<String> authorise;
+    private volatile java.util.function.BiPredicate<String, Transport.Kind> authorise;
+    private volatile java.util.function.BiConsumer<String, String> divergenceSink = (pin, endpoint) -> { };
     private volatile boolean allowObservable = true;
     private volatile Duration timeout = Duration.ofSeconds(10);
     private volatile Duration presenceWindow = Duration.ofMinutes(5);
@@ -132,6 +150,12 @@ public class SyncService implements Transport.FrameListener {
 
     private volatile Consumer<byte[]> cardSink = c -> { };
     private volatile BiConsumer<PeerEndpoint, Delivery> deliverySink = (p, d) -> { };
+    private volatile PeerCallHandler peerCallHandler;
+    private final java.util.concurrent.atomic.AtomicLong nextCallId = new java.util.concurrent.atomic.AtomicLong(1);
+    private record PendingCall(CompletableFuture<byte[]> reply, Object exchange) {
+    }
+
+    private final Map<Long, PendingCall> pendingCalls = new ConcurrentHashMap<>();
 
     private final Map<String, Pending> pendingInitiators = new ConcurrentHashMap<>();
     private final Map<String, SecureChannel.Responder> pendingResponders = new ConcurrentHashMap<>();
@@ -150,7 +174,7 @@ public class SyncService implements Transport.FrameListener {
         this.beaconKey = beaconKey == null ? null : beaconKey.clone();
         this.clock = clock;
         String own = channelKey.fingerprint();
-        this.authorise = own::equals;
+        this.authorise = (fp, kind) -> own.equals(fp);
     }
 
     /** Sets this service as the listener on each transport. Use a {@link FrameRouter} to share one. */
@@ -176,7 +200,27 @@ public class SyncService implements Transport.FrameListener {
 
     /** Which session keys may sync here. Defaults to this service's own key. */
     public SyncService authorising(Predicate<String> authorise) {
+        this.authorise = (fp, kind) -> authorise.test(fp);
+        return this;
+    }
+
+    /**
+     * Like {@link #authorising(Predicate)}, but also told which kind of
+     * transport the session is on. {@link org.shalim.trust.HubSessionPolicy}
+     * uses this to admit an unknown hub only over the hub's own Wi-Fi.
+     */
+    public SyncService authorisingBy(java.util.function.BiPredicate<String, Transport.Kind> authorise) {
         this.authorise = authorise;
+        return this;
+    }
+
+    /**
+     * Told when a replica of this hub (a session with this hub's own key)
+     * advertises a different censor pin: (their pin, endpoint id). Wire to
+     * {@code HubAdministration.onPeerDivergence}.
+     */
+    public SyncService onCensorDivergence(java.util.function.BiConsumer<String, String> sink) {
+        this.divergenceSink = sink;
         return this;
     }
 
@@ -209,6 +253,12 @@ public class SyncService implements Transport.FrameListener {
 
     public SyncService onDelivery(BiConsumer<PeerEndpoint, Delivery> sink) {
         this.deliverySink = sink;
+        return this;
+    }
+
+    /** Answers hub-to-hub calls on sessions that {@code authorise} let in. */
+    public SyncService answeringPeerCalls(PeerCallHandler handler) {
+        this.peerCallHandler = handler;
         return this;
     }
 
@@ -356,6 +406,52 @@ public class SyncService implements Transport.FrameListener {
         }
     }
 
+    /**
+     * One hub-to-hub call over an authenticated session: sends the request
+     * and waits for the reply. Null if no transport can carry it, the session
+     * fails, the peer does not answer in time, or it answers "nothing". A
+     * null is never a refusal; callers treat it as not heard from today.
+     */
+    public byte[] call(PeerEndpoint peer, byte[] request) {
+        Transport t = transportFor(peer);
+        if (t == null || !Job.PEER_CALL.fits(t) || request == null) {
+            return null;
+        }
+        long id = nextCallId.getAndIncrement() & 0xffffffffL;
+        byte[] inner = Bytes.concat(Wire.writer().u8(MessageType.PEER_CALL).u32(id).done(), request);
+        if (inner.length + SecureChannel.Session.overhead() > t.maxPayloadBytes()) {
+            return null;
+        }
+        CompletableFuture<byte[]> reply = new CompletableFuture<>();
+        try {
+            Exchange ex = ensureSession(peer, t);
+            // Bound to this session: a reply on any other session, even from
+            // another authorised peer, cannot complete it.
+            pendingCalls.put(id, new PendingCall(reply, ex));
+            if (!t.send(peer, ex.session.seal(inner))) {
+                return null;
+            }
+            return reply.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (SecureChannel.ChannelException | TimeoutException | ExecutionException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            pendingCalls.remove(id);
+        }
+    }
+
+    /** The authenticated key of the session this service holds with a peer, if any. */
+    public String sessionKeyOf(PeerEndpoint peer) {
+        for (Exchange ex : sessions.values()) {
+            if (ex.peer.equals(peer)) {
+                return ex.session.remoteFingerprint();
+            }
+        }
+        return null;
+    }
+
     /** Gossips a public card to whoever is in range. */
     public boolean gossip(byte[] card) {
         Transport t = selectTransport(Job.CARD_GOSSIP);
@@ -471,8 +567,8 @@ public class SyncService implements Transport.FrameListener {
         }
         try {
             SecureChannel.Session s = p.initiator.onResponse(frame);
-            Predicate<String> auth = authorise;
-            if (auth != null && !auth.test(s.remoteFingerprint())) {
+            java.util.function.BiPredicate<String, Transport.Kind> auth = authorise;
+            if (auth != null && !auth.test(s.remoteFingerprint(), p.transport.kind())) {
                 throw new SecureChannel.ChannelException("responder not authorised");
             }
             if (!p.transport.send(p.peer, p.initiator.finalMessage())) {
@@ -496,7 +592,8 @@ public class SyncService implements Transport.FrameListener {
         if (r == null) {
             return;
         }
-        SecureChannel.Session s = r.onFinish(frame, authorise);
+        java.util.function.BiPredicate<String, Transport.Kind> auth = authorise;
+        SecureChannel.Session s = r.onFinish(frame, auth == null ? null : fp -> auth.test(fp, via.kind()));
         from.authenticated(s, clock.instant());
         sessions.put(sessionKey(from, sid), new Exchange(s, from, via));
     }
@@ -607,6 +704,8 @@ public class SyncService implements Transport.FrameListener {
                 case MessageType.LOG_ENTRIES -> onEntries(r);
                 case MessageType.DONE -> onDone(r);
                 case MessageType.DELIVERY -> onDelivery(r);
+                case MessageType.PEER_CALL -> onPeerCall(r, inner);
+                case MessageType.PEER_REPLY -> onPeerReply(r, inner);
                 default -> throw new Wire.WireException("unknown inner message");
             }
         }
@@ -631,6 +730,10 @@ public class SyncService implements Transport.FrameListener {
             String ours = censorPin == null ? null : censorPin.getArtefactHash();
             pinsMatch = ours != null && peerPin != null && Bytes.equalHex(ours, peerPin);
             outcome.censorMismatch = !pinsMatch;
+            if (ours != null && peerPin != null && !pinsMatch
+                    && channelKey.fingerprint().equals(session.remoteFingerprint())) {
+                divergenceSink.accept(peerPin, peer.getEndpointId());
+            }
             if (!helloSent) {
                 sendHello();
             }
@@ -727,6 +830,35 @@ public class SyncService implements Transport.FrameListener {
             r.end();
             if (j == Job.MEETING_REQUEST && payload != null) {
                 deliverySink.accept(peer, new Delivery(j, payload));
+            }
+        }
+
+        private void onPeerCall(Wire.Reader r, byte[] inner) {
+            long id = r.u32();
+            PeerCallHandler h = peerCallHandler;
+            byte[] reply = null;
+            if (h != null) {
+                byte[] request = java.util.Arrays.copyOfRange(inner, 5, inner.length);
+                try {
+                    reply = h.handle(session.remoteFingerprint(), request);
+                } catch (RuntimeException e) {
+                    reply = null; // a malformed call gets "no answer", never a stack trace
+                }
+            }
+            Wire.Writer w = Wire.writer().u8(MessageType.PEER_REPLY).u32(id).bool(reply != null);
+            byte[] out = reply == null ? w.done() : Bytes.concat(w.done(), reply);
+            if (out.length + SecureChannel.Session.overhead() > transport.maxPayloadBytes()) {
+                out = Wire.writer().u8(MessageType.PEER_REPLY).u32(id).bool(false).done();
+            }
+            send(out);
+        }
+
+        private void onPeerReply(Wire.Reader r, byte[] inner) {
+            long id = r.u32();
+            boolean present = r.bool();
+            PendingCall p = pendingCalls.get(id);
+            if (p != null && p.exchange() == this && session.isInitiator()) {
+                p.reply().complete(present ? java.util.Arrays.copyOfRange(inner, 6, inner.length) : null);
             }
         }
 

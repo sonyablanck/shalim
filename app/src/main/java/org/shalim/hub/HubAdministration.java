@@ -495,12 +495,33 @@ public class HubAdministration {
         return after;
     }
 
-    /** A replica advertised a different censor during sync. */
+    /**
+     * A replica advertised a different censor during sync (wired from
+     * {@code SyncService.onCensorDivergence}). Decided 10 December 2026: the
+     * first report is flagged to admins without restricting members; a
+     * confirmation — a second replica, or the same one at least an hour later,
+     * within seven days — restricts as before.
+     */
     public CensorIntegrity onPeerDivergence(String peerPin, String peerEndpointId) {
         Instant now = runtime.now();
         String expected = hub.getPolicy() == null ? null : hub.getPolicy().getRequiredCensorPinHash();
-        CensorIntegrity after = CensorIntegrity.peerDivergence(expected, peerPin, peerEndpointId, now);
-        recordIntegrity(hub.getCensorIntegrity(), after, now);
+        CensorIntegrity before = hub.getCensorIntegrity();
+        if (before != null && before.requiresRestriction()) {
+            return before; // already restricted; nothing new to say
+        }
+        CensorIntegrity after;
+        if (before != null && before.confirmedBy(peerEndpointId, now)) {
+            after = CensorIntegrity.peerDivergence(expected, peerPin, peerEndpointId, now);
+        } else if (before != null && before.getState() == CensorIntegrity.State.PEER_DIVERGENCE_REPORTED
+                && !now.isAfter(before.getCheckedAt().plus(CensorIntegrity.DIVERGENCE_CONFIRM_WINDOW))) {
+            return before; // the same replica again within the hour: not yet a confirmation
+        } else {
+            after = CensorIntegrity.peerDivergenceReported(expected, peerPin, peerEndpointId, now);
+            hub.setCensorIntegrity(after);
+            runtime.log(HubLog.EventType.CENSOR_DIVERGENCE_REPORTED, null, null, peerEndpointId, now);
+            return after;
+        }
+        recordIntegrity(before, after, now);
         return after;
     }
 

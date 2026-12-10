@@ -40,7 +40,7 @@ import java.util.List;
  * <p><strong>Not a distrust list.</strong> A revoked link is recorded here so
  * it can be appealed, with a pointer into the {@link ProbeLedger}; it is pruned
  * with the ledger. Nothing about a revocation is published: the peer's card
- * simply carries one fewer {@link BondProof}.
+ * simply carries one fewer {@link VerificationProof}.
  *
  * <p><strong>Not a person-level signal.</strong> Losing authentication caps a
  * hub's members at GUEST <em>inside that hub</em> only. It never touches their
@@ -48,10 +48,8 @@ import java.util.List;
  */
 public class WebOfTrust {
 
-    /** Minimum and maximum a searcher may ask for; 0 is never accepted. */
-    public static final int MIN_SEARCH_BONDS = 1;
-    public static final int MAX_SEARCH_BONDS = 5;
-    public static final int DEFAULT_SEARCH_BONDS = 2;
+    // Search levels moved to org.shalim.discovery.HubDirectory in stage 5b:
+    // 1 to 5, default 2, counted as verified hubs that check a hub, not bonds.
 
     /** Significance needed before statistical over-blocking counts. One in a hundred. */
     static final double SIGNIFICANCE = 0.01;
@@ -310,12 +308,17 @@ public class WebOfTrust {
     }
 
     /**
-     * Forms or lapses bonds after links change. A bond needs both directions
-     * and both signatures; the exchange that collects the other signature is
-     * stage 5's. Returns the number of bonds current now.
+     * Lapses bonds after links change. A bond needs both directions and both
+     * signatures; {@link BondExchange} collects them. A bond whose peer no
+     * longer counts in both directions is dropped now rather than left to
+     * expire. Returns the number of bonds current now.
      */
     public synchronized int refreshBonds(Instant now) {
         bonds.removeIf(b -> b.getExpiresAt() != null && !now.isBefore(b.getExpiresAt()));
+        bonds.removeIf(b -> {
+            String peer = b.otherParty(ownerKeyFingerprint);
+            return !AuthBond.mutualFromHere(outboundTo(peer), inboundFrom(peer), now);
+        });
         return currentBondCount(now);
     }
 
@@ -351,11 +354,6 @@ public class WebOfTrust {
     /** Current bond count. What search thresholds are compared against. */
     public synchronized int currentBondCount(Instant now) {
         return (int) bonds.stream().filter(b -> b.isCurrent(now)).count();
-    }
-
-    /** Anonymised proofs for this hub's card. Stage 5. */
-    public List<BondProof> publishableProofs(List<byte[]> ringOfListedIssuerKeys, Instant now) {
-        return List.of();
     }
 
     /**
@@ -639,5 +637,70 @@ public class WebOfTrust {
 
     public Instant getEverUnlockedAt() {
         return everUnlockedAt;
+    }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    static void write(org.shalim.transport.Wire.Writer w, WebOfTrust web) {
+        synchronized (web) {
+            w.string(web.ownerKeyFingerprint);
+            w.u32(web.outbound.size());
+            web.outbound.forEach(l -> AuthLink.write(w, l));
+            w.u32(web.inbound.size());
+            web.inbound.forEach(l -> AuthLink.write(w, l));
+            w.u32(web.bonds.size());
+            web.bonds.forEach(b -> TrustWire.bond(w, b));
+            w.u32(web.runs.size());
+            web.runs.forEach(r -> AuditRun.write(w, r));
+            w.u32(web.localFindings.size());
+            web.localFindings.forEach(a -> AuditAnomaly.write(w, a));
+            w.instant(web.everUnlockedAt);
+        }
+    }
+
+    static void readInto(org.shalim.transport.Wire.Reader r, WebOfTrust web) {
+        synchronized (web) {
+            String owner = r.string(TrustWire.MAX);
+            if (!web.ownerKeyFingerprint.equals(owner)) {
+                throw new org.shalim.transport.Wire.WireException("trust state belongs to another hub");
+            }
+            web.outbound.clear();
+            int no = TrustWire.count(r);
+            for (int i = 0; i < no; i++) {
+                AuthLink l = AuthLink.read(r);
+                if (!owner.equals(l.getAuthenticatorKeyFingerprint())) {
+                    throw new org.shalim.transport.Wire.WireException("outbound link not from this hub");
+                }
+                web.outbound.add(l);
+            }
+            web.inbound.clear();
+            int ni = TrustWire.count(r);
+            for (int i = 0; i < ni; i++) {
+                AuthLink l = AuthLink.read(r);
+                if (!owner.equals(l.getSubjectKeyFingerprint())) {
+                    throw new org.shalim.transport.Wire.WireException("inbound link not to this hub");
+                }
+                web.inbound.add(l);
+            }
+            web.bonds.clear();
+            int nb = TrustWire.count(r);
+            for (int i = 0; i < nb; i++) {
+                AuthBond b = TrustWire.bond(r);
+                if (b != null) {
+                    web.bonds.add(b);
+                }
+            }
+            web.runs.clear();
+            int nr = TrustWire.count(r);
+            for (int i = 0; i < nr; i++) {
+                web.runs.add(AuditRun.read(r));
+            }
+            web.localFindings.clear();
+            int nf = TrustWire.count(r);
+            for (int i = 0; i < nf; i++) {
+                web.localFindings.add(AuditAnomaly.read(r));
+            }
+            web.everUnlockedAt = r.instant();
+        }
     }
 }

@@ -68,6 +68,8 @@ public final class PeerAuditor {
     private final org.shalim.crypto.EncryptionKeyPair encryptionKeys;
     private final AuditResponder responder;
     private final org.shalim.hub.ProvisionalStatus provisional;
+    private final BondExchange bonds;
+    private final Vouching vouching;
 
     /** The last reason a set-up was refused, for the admin who tried. */
     private ProberEligibility.Result lastRefusal;
@@ -94,8 +96,24 @@ public final class PeerAuditor {
                 .withProvisional(provisional)
                 .withEvents((type, peer, detail, now) -> runtime.log(type, null, peer, detail, now));
         this.replay = new ReplayAuditor(own, runtime.getCensor(), ledger, encryptionKeys);
-        this.responder = new AuditResponder(runtime, issuer, new NullifierRegistry(own), this.schedule, web,
+        this.bonds = new BondExchange(runtime.getHubKey(), web);
+        this.vouching = new Vouching(runtime.getHubKey(), web);
+        this.responder = new AuditResponder(runtime, issuer, new NullifierRegistry(own), this.schedule, web, bonds,
+                vouching,
                 () -> refreshStanding(runtime.now()));
+    }
+
+    /**
+     * Binds the ring scheme for verification proofs, this hub's ring identity
+     * (from {@link RingSignatureScheme#newIdentity} on creation, then from the
+     * trust snapshot), and the directory of verified hubs from held cards.
+     * With no scheme, links and bonds still work but no proof is made or
+     * accepted.
+     */
+    public PeerAuditor withVouching(RingSignatureScheme scheme, byte[] ringIdentity,
+                                    Vouching.VerifierDirectory directory) {
+        vouching.configure(scheme, ringIdentity, directory);
+        return this;
     }
 
     // --- setting up -------------------------------------------------------
@@ -132,10 +150,7 @@ public final class PeerAuditor {
         String own = runtime.getHubKey().fingerprint();
         // 1. No shared admins, by PSI-CA. Hub-to-hub, never through the membership.
         byte[] exp = AdminOverlapCheck.newExponent();
-        List<String> admins = hub.getRoster().getMemberships().stream()
-                .filter(x -> x.getRole() == org.shalim.identity.Role.ADMIN)
-                .map(org.shalim.identity.Membership::getUserId).toList();
-        List<byte[]> theirs = peer.overlapRound1(own, AdminOverlapCheck.blindOwnAdmins(admins, exp));
+        List<byte[]> theirs = peer.overlapRound1(own, AdminOverlapCheck.blindOwnAdmins(ownAdmins(), exp));
         peer.overlapRound2(own, AdminOverlapCheck.doubleBlind(theirs, exp));
         // 2. The admin's device presents an anonymous credential for the peer.
         LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
@@ -207,6 +222,13 @@ public final class PeerAuditor {
                 web.assess(link.getSubjectKeyFingerprint(), now); // lets dormancy advance
                 continue;
             }
+            // 0. No shared admins, re-checked daily (stage 5a). The peer refuses
+            //    today's presentation unless this ran first.
+            byte[] exp = AdminOverlapCheck.newExponent();
+            List<byte[]> theirs = peer.overlapRound1(own, AdminOverlapCheck.blindOwnAdmins(ownAdmins(), exp));
+            if (theirs != null) {
+                peer.overlapRound2(own, AdminOverlapCheck.doubleBlind(theirs, exp));
+            }
             // 1. Re-proved daily. Promotion to admin there ends the link today.
             ProberCredentials creds = device == null ? null : device.apply(link.getProbingAdminUserId());
             EligibilityProof proof = creds == null ? null : creds.present(peer.keyFingerprint(), own, day,
@@ -243,6 +265,14 @@ public final class PeerAuditor {
             }
             // 3. Tell the peer where it stands.
             peer.deliverStatement(LinkStatement.issue(runtime.getHubKey(), link, now), now);
+            // 4. Vouch, if the link still counts. Not vouching is how a
+            //    withdrawal reaches everyone: the old proof lapses.
+            VerificationProof vouch = vouching.vouchFor(peer.keyFingerprint(), now);
+            if (vouch != null) {
+                peer.deliverVerificationProof(vouch, now);
+            }
+            // 5. Bond, if both directions count from here.
+            bonds.exchangeWith(peer, now);
         }
         web.refreshBonds(now);
         return out;
@@ -326,6 +356,11 @@ public final class PeerAuditor {
                                      java.util.random.RandomGenerator rng, AuditSchedule.ActiveHours hours) {
         if (schedule.modeFor(peerTrafficBand, link.getEligibility()) != AuditSchedule.Mode.FULL) {
             return null;
+        }
+        synchronized (this) {
+            if (reEvaluate.remove(link.getSubjectKeyFingerprint())) {
+                return now; // another checker dropped away: look again now
+            }
         }
         return schedule.nextSyntheticAt(now, schedule.syntheticRatePerDay(peerTrafficBand), rng, hours);
     }
@@ -465,9 +500,83 @@ public final class PeerAuditor {
         web.wipe();
         replay.wipe();
         responder.getRegistry().wipe();
+        vouching.wipe();
     }
 
     // --- accessors --------------------------------------------------------
+
+    private List<String> ownAdmins() {
+        return runtime.getHub().getRoster().getMemberships().stream()
+                .filter(x -> x.getRole() == org.shalim.identity.Role.ADMIN)
+                .map(org.shalim.identity.Membership::getUserId).toList();
+    }
+
+    String hubId() {
+        return runtime.getHub().getHubId();
+    }
+
+    String hubKeyFingerprint() {
+        return runtime.getHubKey().fingerprint();
+    }
+
+    Instant now() {
+        return runtime.now();
+    }
+
+    public org.shalim.crypto.EncryptionKeyPair getEncryptionKeys() {
+        return encryptionKeys;
+    }
+
+    /**
+     * An admin withdraws this hub's verification of a peer by hand: they are
+     * a member inside it and may have seen what probes cannot. Revokes the
+     * link, with the usual evidence pin and appeal, and so stops the vouch;
+     * the peer's count drops by one within an epoch and a day. Only this
+     * hub's own admins, and only for a link this hub holds.
+     */
+    public boolean withdraw(String actorUserId, String peerKeyFingerprint, Instant now) {
+        boolean admin = runtime.getHub().getRoster().membershipOf(actorUserId)
+                .map(m -> m.getRole() == org.shalim.identity.Role.ADMIN).orElse(false);
+        AuthLink link = web.outboundTo(peerKeyFingerprint);
+        if (!admin || link == null || !web.revoke(link, now)) {
+            return false;
+        }
+        runtime.log(org.shalim.hub.HubLog.EventType.AUTH_LINK_REVOKED, actorUserId, null, "withdrawn by hand", now);
+        refreshStanding(now);
+        return true;
+    }
+
+    private final java.util.Map<String, Integer> lastSeenCounts = new java.util.HashMap<>();
+    private final java.util.Set<String> reEvaluate = new java.util.HashSet<>();
+
+    /**
+     * Tells the auditor how many verified hubs a peer it checks now shows,
+     * from the directory. A drop means some other checker withdrew or let its
+     * link lapse; nobody can tell which. This hub's answer is to look again
+     * sooner: the next synthetic probe for that peer is due at once
+     * ({@link #scheduleSynthetic}). Says nothing to anyone.
+     */
+    public synchronized boolean noteVerificationCount(String peerKeyFingerprint, int count) {
+        Integer last = lastSeenCounts.put(peerKeyFingerprint, count);
+        if (last != null && count < last && web.outboundTo(peerKeyFingerprint) != null
+                && web.outboundTo(peerKeyFingerprint).counts(runtime.now())) {
+            reEvaluate.add(peerKeyFingerprint);
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized boolean isReEvaluating(String peerKeyFingerprint) {
+        return reEvaluate.contains(peerKeyFingerprint);
+    }
+
+    public Vouching getVouching() {
+        return vouching;
+    }
+
+    public BondExchange getBonds() {
+        return bonds;
+    }
 
     public ProberEligibility.Result getLastRefusal() {
         return lastRefusal;

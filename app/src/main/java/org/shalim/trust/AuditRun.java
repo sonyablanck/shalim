@@ -101,6 +101,13 @@ public class AuditRun {
     /** The local censor (or prober device's) was not verified, so nothing was measured. */
     private boolean localUnverified;
 
+    /**
+     * Set on a synthetic run read back from storage. The sample and both
+     * sides' outcomes are not stored (they may hold generated probe text,
+     * which nothing persists), so this records that they were complete.
+     */
+    private boolean restoredComplete;
+
     /** Scoreable synthetic or organic outcomes needed before a run says anything. */
     static final int MIN_SCOREABLE = 3;
 
@@ -132,7 +139,8 @@ public class AuditRun {
         if (localUnverified || pinMismatch || has(AuditAnomaly.Kind.PROBE_DETECTION)) {
             return Verdict.VOID;
         }
-        if (kind == Kind.SYNTHETIC && (sample.isEmpty() || localOutcomes.isEmpty() || peerOutcomes.isEmpty())) {
+        if (kind == Kind.SYNTHETIC && !restoredComplete
+                && (sample.isEmpty() || localOutcomes.isEmpty() || peerOutcomes.isEmpty())) {
             return Verdict.VOID;
         }
         // 1b. Replay is decided directly.
@@ -364,5 +372,55 @@ public class AuditRun {
 
     public boolean isDisclosed() {
         return disclosed;
+    }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    /** Everything assess() reads. Not the sample or outcomes: no probe text is ever stored. */
+    static void write(org.shalim.transport.Wire.Writer w, AuditRun run) {
+        TrustWire.en(w, run.kind);
+        w.string(run.runId).string(run.peerKeyFingerprint).string(run.corpusVersion).string(run.corpusHash)
+                .u64(run.sampleSeed);
+        w.u32(run.anomalies.size());
+        run.anomalies.forEach(a -> AuditAnomaly.write(w, a));
+        w.u32(run.scores.size());
+        run.scores.forEach(d -> DifferenceScore.write(w, d));
+        w.instant(run.startedAt).instant(run.completedAt);
+        TrustWire.en(w, run.via);
+        w.bool(run.disclosed).u32(run.replayExpected).u32(run.replayRealScored).u32(run.replayMatched)
+                .u32(run.replayPads).u32(run.replayUndetermined).bool(run.pinMismatch).bool(run.localUnverified)
+                .bool(run.restoredComplete || (!run.sample.isEmpty() && !run.localOutcomes.isEmpty()
+                        && !run.peerOutcomes.isEmpty()));
+    }
+
+    static AuditRun read(org.shalim.transport.Wire.Reader r) {
+        AuditRun run = new AuditRun();
+        run.kind = TrustWire.en(r, Kind.class);
+        run.runId = r.string(TrustWire.MAX);
+        run.peerKeyFingerprint = r.string(TrustWire.MAX);
+        run.corpusVersion = r.string(TrustWire.MAX);
+        run.corpusHash = r.string(TrustWire.MAX);
+        run.sampleSeed = r.u64();
+        int na = TrustWire.count(r);
+        for (int i = 0; i < na; i++) {
+            run.anomalies.add(AuditAnomaly.read(r));
+        }
+        int ns = TrustWire.count(r);
+        for (int i = 0; i < ns; i++) {
+            run.scores.add(DifferenceScore.read(r));
+        }
+        run.startedAt = r.instant();
+        run.completedAt = r.instant();
+        run.via = TrustWire.en(r, org.shalim.transport.Transport.Kind.class);
+        run.disclosed = r.bool();
+        run.replayExpected = (int) r.u32();
+        run.replayRealScored = (int) r.u32();
+        run.replayMatched = (int) r.u32();
+        run.replayPads = (int) r.u32();
+        run.replayUndetermined = (int) r.u32();
+        run.pinMismatch = r.bool();
+        run.localUnverified = r.bool();
+        run.restoredComplete = r.bool();
+        return run;
     }
 }

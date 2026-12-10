@@ -27,4 +27,7 @@ public final class MessageType {
     public static final int LOG_ENTRIES = 0x41;
     public static final int DONE = 0x42;
     public static final int DELIVERY = 0x43;
+    /** Hub-to-hub request inside a session: authentication and bond exchange (stage 5a). */
+    public static final int PEER_CALL = 0x44;
+    public static final int PEER_REPLY = 0x45;
 }

@@ -11,24 +11,32 @@ working during a blackout.
 
 ---
 
-## ⚠️ Status: hub core and inter-hub checks built on stub models; discovery and real models still skeleton
+## ⚠️ Status: stages 1–5 built on stub models; real models and the client still to come
 
-**Stages 1–4 of 7 are done:**
+**Stages 1–5 of 7 are done:**
 - crypto and identity primitives;
 - transport and network claims;
 - the hub core: creation, roster, roles and restrictions, policy, the query
   pipeline, meeting requests, earning skills, attestations, retention, and
   encrypted persistence;
 - inter-hub authentication: link setup, replay, organic and synthetic probes,
-  `WebOfTrust`, revocation and appeal, and provisional status.
+  `WebOfTrust`, revocation and appeal, and provisional status;
+- stage 5a: bond exchange, bond proofs and rings, hub-to-hub calls over
+  authenticated sync sessions, persisted trust state, the daily admin-overlap
+  check, question 23's clock tolerances, and PSI-CA moved to a 3072-bit group;
+- stage 5b: verification by the checking hub, trust roots, signed hub cards,
+  the directory and search, withdrawal, two-step divergence quarantine, and
+  onboarding-meeting requests.
 
 All of this is real code with tests. A hub can be created, run, searched,
 saved and reloaded, and one hub can check another and revoke it. It all runs
-on fixed-output *stub* models, though, and discovery and the real models are
-still pseudo-code. The anonymous prober credential is a seam with no
+on fixed-output *stub* models, though, and the real models are still
+pseudo-code. The anonymous prober credential is a seam with no
 implementation, so **no link can be set up outside the tests** until a
-scheme is chosen (question 18). See *Build order* and the stage sections
-below.
+scheme is built (question 18). The ring scheme behind verification proofs is
+chosen (Semaphore/RLN style) but also has no implementation yet, so **only the
+founding hubs can appear in search outside the tests**. See *Build order* and the
+stage sections below.
 
 - No models are bundled or integrated. `TinyCensor`, `QwenMatchmaker` and
   `TinyProber` are interface implementations with no inference behind them.
@@ -229,7 +237,12 @@ stay deterministic stubs until the protocol logic around them is proven.
 4. **Inter-hub authentication against those stubs: link setup, replay,
    organic and synthetic streams, `WebOfTrust`, revocation.** ✅ Done 19
    November 2026.
-5. Hub search, bonds and dispute handling.
+5. Hub search, bonds and dispute handling, in two halves:
+   - **5a. Bonds, bond exchange over sync, trust-state persistence, the daily
+     admin-overlap check, clock tolerances.** ✅ Done 6 December 2026.
+   - **5b. Cards, trust roots, the directory and search (levels 1–5), withdrawal,
+     two-step divergence quarantine, onboarding requests.** ✅ Done 10 December
+     2026. Cross-hub appeals were dropped: they need an arbiter above hubs.
 6. Real models, in this order: TinyCensor (the safety gate), then
    QwenMatchmaker, then the prober. The prober's difference scores can only be
    calibrated against real Matchmaker outputs.
@@ -310,8 +323,8 @@ the user id is derived from the key and so has to come after it.
 
 - **BBS credentials, RLN nullifiers, PSI-cardinality, linkable ring
   signatures** (`MemberCredential`, `EpochNullifier`, `AdminOverlapCheck`,
-  `BondProof`, `SkillCredential`). The schemes are unchosen (question 18), and
-  writing them by hand would be the riskiest code in the project.
+  `VerificationProof`, `SkillCredential`). Schemes: question 18; the ring
+  construction is chosen (Semaphore/RLN). The credential and ring schemes stay seams rather than hand-written code.
 - **Device key attestation** (`DeviceBinding.attest` and `verifyAttestation`).
   It is platform code, needs real device chains to test, and **fails closed**:
   until it is done, no member counts as attested, so nobody can act as a
@@ -608,6 +621,178 @@ real models implement them in stage 6 and nothing here needs to change.
 - **Re-running the admin-overlap check** daily. It runs at setup only.
 - **Question 23's clock tolerances** on replay days.
 - **Real paraphrase and scoring** (stage 6).
+
+## Bonds, persistence and calls over sync (6 December 2026, stage 5a)
+
+Built against the stub models, like stage 4. Two decisions shaped it: the
+December 2026 crypto review (question 31), and the choice of a
+Semaphore/RLN-style construction for anonymous membership proofs (question 18).
+
+### What is now real code
+
+| Where | What |
+| --- | --- |
+| `trust.AuthBond` | `mutualFromHere` (each side checks only its own records: its link out, and the peer's current signed statement about the link in); `propose`; `cosign`, which checks the proposer's signature and a bounded expiry; `received` for wire and storage |
+| `trust.BondExchange` (new) | The daily exchange: propose, co-sign, verify, record, then vouch with a `BondProof`. The receiving side keeps proofs for its card, verifies those it can, and caps them at 16 per epoch; `verifiedCount` |
+| `trust.BondProof` | Rewritten as real code. Signed by the bonded **peer**, not the subject; names its ring; link tag bound to (subject, epoch); three-day epochs plus a day's grace; `count` takes the most distinct tags in any **one** epoch, never a sum across epochs |
+| `trust.BondRing` (new) | Ring choice by distance tier (20, 40, 80, 160 miles), padded to at least 5, capped at 32, never including the subject; `resolve` refuses a ring with any member this device holds no card for |
+| `trust.RingSignatureScheme` (new) | The seam, with the requirements any implementation must meet. No implementation in the main tree |
+| `trust.LinkPeerWire` (new) | `LinkPeer` over a session: `Remote` for the auditor, `Server` for the target. Every call that names an authenticating hub must name the session's own key |
+| `transport.SyncService` | `PEER_CALL` job (Wi-Fi or cellular only); `call` and `answeringPeerCalls`, with each pending reply bound to the session it was sent on |
+| `trust.TrustSnapshot`, `TrustWire` (new) | Links both ways with nonce secrets, bonds, received proofs, runs in the window, the probe ledger, heads, the nullifier registry, the replay key and the ring identity, stored as `trust-<hubId>` in the encrypted store |
+| `trust.AuditResponder`, `PeerAuditor` | The admin-overlap check runs at the start of every daily run, and a presentation is refused without a check from the last hour |
+| `trust.ClockTolerance` (new) | ±10 minutes on signed timestamps (statements, attestations); openings only for days `today − 8` to `today` |
+| `trust.AdminOverlapCheck` | RFC 3526 group 15 (3072-bit), checked in tests as a safe prime with the RFC's fixed bits |
+
+### Design changes made along the way
+
+1. **The peer signs the bond proof.** The pseudo-code had the subject build
+   its own proof with its own key, which proves nothing. The peer now proves
+   it is one of the ring and hands the proof over during the exchange.
+2. **Rings are named, and chosen by tier.** Naming the members (decided 6
+   December) fixes the failures of a hashed ring at region edges. Two simpler
+   rules were rejected because they point at the signer: swapping a distant
+   signer into a nearby ring makes it the outlier, and growing the ring until
+   it reaches the signer makes the signer its furthest member. With tiers, a
+   proof says only roughly how far away its signer is.
+3. **A ring needs a card for every member.** Otherwise a hub could pad a ring
+   with commitments it invented and vouch for itself as often as it liked.
+4. **Counting is per epoch.** One peer's proofs in two epochs carry different
+   tags; summing them would count it twice during the grace day.
+5. **Bonds are dropped as soon as either side's records stop showing both
+   directions,** not left to expire.
+6. **A target answers only for the session's own key.** In process this was
+   true by construction. Over the wire, any authorised peer could otherwise
+   ask for another hub's openings by naming it.
+7. **Synthetic probe samples are not persisted,** since they can hold
+   generated probe text. A restored run keeps its scores and anomalies, which
+   is everything `assess` reads, but a manual disclosure of a run from before
+   a restart cannot regenerate its texts.
+8. **PSI-CA moved from 2048-bit group 14 to 3072-bit group 15.** A
+   retroactive break would expose which admins sit in which other hubs.
+9. ~~**0 is now a search level.**~~ Superseded in 5b: there is no level 0,
+   and search counts verifications, not bonds.
+10. **An overlap check is reused for an hour, not consumed.** A retransmitted
+    presentation is answered the same way; the next day's run replaces it.
+
+### Signature changes
+
+- `AuthBond.formIfMutual` and `toProof` are gone; `propose`, `cosign`,
+  `received` and `mutualFromHere` replace them.
+- `LinkPeer` gained `cosignBond` and `deliverBondProof`.
+- `WebOfTrust.publishableProofs` moved to `BondExchange.publishableProofs(now)`.
+- `PeerAuditor.withBonds(scheme, ringIdentity, directory)`, `getBonds()`,
+  `getEncryptionKeys()`.
+- `AuditResponder` takes the `BondExchange`.
+- `BondProof.verify(scheme, commitmentOf, now)` and `BondProof.count(...)`.
+- `HubCard.verifiedBondCount(scheme, commitmentOf, now)` (pseudo-code), and
+  the card gains `ringCommitment`, `createdOn` and `issuedAt`.
+- `Attestation.MAX_CLOCK_SKEW` is 10 minutes, from `ClockTolerance`.
+- `EncryptionKeyPair.exportPrivateForStorage()`, for the trust snapshot only.
+
+### Deliberately not yet
+
+- **The ring scheme itself.** Semaphore/RLN over BLS12-381 by JNI, with a
+  trusted-setup ceremony for Shalim's own circuit. Until then nothing is
+  vouched, and search above level 0 is empty outside the tests.
+- **Moving `SkillCredentialScheme` onto `RingSignatureScheme`**, and
+  possibly the prober credential (question 18). Same construction; 5b or later.
+- **Who may open a session to ask for a link** (question 32). `authorise`
+  has to admit a hub with no link yet, and nothing yet wires `SyncService` to
+  the trust layer in the runtime loop.
+- **Cards, the directory and disputes** (5b).
+- **Post-quantum migration** (question 31).
+
+## Cards, search and withdrawal (10 December 2026, stage 5b)
+
+Decisions taken on 10 December changed what search counts, so stage 5b
+began by reworking part of 5a.
+
+### What "verified" now means
+
+- **One link in, not a bond.** A hub is verified by a peer when that peer's
+  admin has joined it as an ordinary member and the peer's link into it
+  counts. The checking hub signs the proof (`VerificationProof`, formerly
+  `BondProof`). Bonds still form and are kept by the two hubs, but search no
+  longer counts them.
+- **Trust roots.** The founding hubs, signed into a root list by the release
+  key and shipped with each release (`TrustRoots`). A device works out the
+  verified set from the cards it holds (`VerifiedSet`): roots, then any hub
+  with a proof whose ring is made *entirely* of verified hubs, repeated until
+  nothing changes. Groups vouching only for each other never get in, even
+  with roots padded into their ring.
+- **Search levels 1 to 5, default 2** (`HubDirectory`). Level 1 is labelled
+  weak. There is no level 0: a hub that no verified hub checks never appears
+  in search, and can be reached only by poster code or link. Founding hubs
+  appear at every level, marked as such.
+- **Rings of 3 to 12,** drawn from verified hubs only. Three is safe at
+  launch: the only verifiers are the founding hubs, and saying "one of the
+  founders checks this hub" reveals nothing the size of the network doesn't.
+  The cap of 12 is what fits a proof in one 511-byte frame.
+
+### What is now real code
+
+| Where | What |
+| --- | --- |
+| `trust.VerificationProof`, `VerifierRing` | Renamed from `BondProof` and `BondRing`; signed by the checking hub; ring minimum 3, maximum 12 |
+| `trust.Vouching` (new) | Makes a proof after each daily run in which the link still counts; keeps proofs about this hub for its card. Not signing is how a withdrawal spreads |
+| `trust.BondExchange` | Bonds only |
+| `trust.TrustRoots`, `VerifiedSet` (new) | The root list, valid only with signatures from 2 of the 3 pinned founder keys, with rollback refusal; the on-device verified set |
+| `trust.PeerAuditor` | `withdraw` (by hand, own admins only); `noteVerificationCount`, which makes the next synthetic probe due at once when a checked hub's count drops |
+| `trust.HubSessionPolicy` (new) | Question 32: its own key always, linked hubs over any transport, strangers only over Wi-Fi |
+| `transport.SyncService` | `authorisingBy(fingerprint, transport kind)`; `onCensorDivergence`, raised when a replica advertises a different pin |
+| `hub.CensorIntegrity`, `HubAdministration` | Two-step divergence: first report flagged to admins (`PEER_DIVERGENCE_REPORTED`), confirmation by a second replica or the same one an hour later restricts; reports lapse after 7 days |
+| `discovery.HubCard` | Rewritten as real code: signed core in one frame; name, 150-character description, up to 3 skills, map point to about 1 km, onboarding key, ring commitment, creation date; re-screened by every receiving device |
+| `discovery.CardGossip` (new) | Core cards and compact proofs in the same frame type; ring members as 12-byte fingerprint prefixes |
+| `discovery.HubDirectory` | Rewritten as real code: holds cards and proofs (proofs kept raw, so one arriving before its ring's cards still counts later), the verified set, search by distance, level, skill and words, poster codes |
+| `discovery.SkillTaxonomy`, `CardSkills` (new) | The 40-term taxonomy v1; the card's three best-attested skills, resources and members counted together, at least 3 attestations each |
+| `discovery.OnboardingRequest`, `OnboardingInbox` (new) | Sealed meeting requests from a one-time key, screened at `MEETING_REQUEST` before an admin sees them, capped at 50, expiring after 14 days; replies sealed so only the asker can read the place and time |
+
+### Design changes made along the way
+
+1. **The card no longer references its proofs.** Proofs authenticate
+   themselves (the subject is inside the signed proof), so the "attachments by
+   hash" plan was unnecessary: the core stays unchanged while proofs refresh.
+2. **Every device re-screens every card** with its own TinyCensor. A hub that
+   tampers with its own censor cannot get a description past anyone else's.
+3. **Card skills include members' skills again,** reversing the stage 1
+   rule that card themes came from resources only. The card shows the three
+   best-attested skills, counting resources and members together, and only
+   skills attested at least 3 times (confirmed 10 December). `SkillTheme`
+   and `ThemeBuilder` are gone.
+4. **The address is not on the card.** It goes only to someone whose
+   onboarding request an admin accepts, and the admin can name a different
+   place each time.
+5. **Cross-hub appeals dropped.** They need an arbiter above hubs. Appeals
+   stay inside the hub (stage 4); a hub going bad is handled by withdrawal.
+6. **"Bond disputes" became withdrawal.** Only a hub that checks another can
+   withdraw its own vouch, so nobody can flag a hub they don't check.
+
+### Signature changes
+
+- `BondProof` → `VerificationProof`; `BondRing` → `VerifierRing`;
+  `LinkPeer.deliverBondProof` → `deliverVerificationProof`.
+- `PeerAuditor.withBonds` → `withVouching(scheme, identity, VerifierDirectory)`;
+  `getVouching()`, `withdraw`, `noteVerificationCount`, `isReEvaluating`.
+- `BondExchange.RingDirectory` → `Vouching.VerifierDirectory`, which
+  `HubDirectory` implements.
+- `WebOfTrust.MIN/MAX/DEFAULT_SEARCH_BONDS` removed; levels live in
+  `HubDirectory`.
+- `HubCard` and `HubDirectory` have entirely new APIs.
+- `AuditResponder` takes `Vouching` as well as `BondExchange`.
+
+### Deliberately not yet
+
+- **The ring scheme itself** (unchanged from 5a). Until it exists, only the
+  founding hubs can appear in search outside the tests.
+- **Routing onboarding requests and replies** to a requester who is not in
+  range: the sealed objects are done; carrying them by store-and-forward is
+  the transport's job (question 35).
+- **Independence between checkers** (option (c)): agreed in principle, but
+  searchers cannot check it without de-anonymising who vouched (question 36).
+- **Wiring into the runtime loop:** `HubSessionPolicy`, `onCensorDivergence`,
+  card issuing and directory feeding are in place but not yet connected in
+  `HubRuntime`; that belongs with the client in stage 7.
 
 ## Current architecture boundary
 
@@ -930,18 +1115,19 @@ what a blackout looks like and the design does not take the Matchmaker away
 when the network is down. Members of a locked hub are told the hub "hasn't
 been checked yet", never that another hub found fault.
 
-**Search shows only mutually authenticated hubs.** A *bond* is two hubs each
-currently authenticating the other. Hub search hides hubs with fewer than two
-bonds by default; the searcher can choose 1 to 5, never 0. A hub that
-authenticates others but is not authenticated back has no bonds and never
-appears; its admin fixes this with a `ReciprocityInvite`, which carries a
-membership invitation (the peer's admin must join, and wait 14 days, to probe
-it) and a request to
-authenticate back. A hub below threshold can still be opened from a link or a
-poster code. Bonds are published on the card as `BondProof`s: linkable ring
-signatures that prove "*n* distinct listed hubs are bonded with this one"
-without saying which, verified on the searcher's device against cards it
-already holds.
+**Search shows only hubs that verified hubs have checked** (revised 10
+December 2026). A hub is verified by a peer when the peer's admin has joined
+it as a member and the peer's link into it counts. Verification traces back
+to the founding hubs in the signed root list, so a group running several hubs
+cannot verify itself. Hub search hides hubs checked by fewer than two verified
+hubs by default; the searcher can choose 1 (labelled weak) to 5, never 0. A
+new hub's admin asks an established hub to check it with a
+`ReciprocityInvite`, which carries a membership invitation (the peer's admin
+must join, and wait, to probe it). A hub below threshold can still be opened
+from a link or a poster code. Checks are published as `VerificationProof`s:
+anonymous, linkable membership proofs, made by each checking hub, that prove
+"*n* distinct verified hubs check this one" without saying which, verified on
+the searcher's device against cards it already holds.
 
 **The 150-character cap is not a substitute for screening.** Brevity limits
 grooming, which needs rapport and therefore room. It does nothing about dealing:
@@ -1018,6 +1204,8 @@ cards, which is why cards are pruned and panic-wiped.
 
 ## Open design questions (September 2026 revision)
 
+Questions 31–33 were added on 6 December with stage 5a and the crypto review,
+34–36 on 10 December with stage 5b.
 Updated 30 September for the prober changes: question 2 is largely addressed,
 4, 7 and 11 have moved, and 15–20 are new. Questions 21–23 were added on 29
 October when the primitives were built, and 24–27 the same day with the
@@ -1184,6 +1372,14 @@ do not fit cleanly. Each is marked in the code where it bites.
     turned out to need nothing beyond the JDK and are now real code; only the
     BBS credential (`MemberCredentialScheme`) is a seam. Consequence: until
     it is bound, no hub can be certified outside the tests.
+    **6 December 2026:** the bond-proof scheme is chosen: Semaphore v3 / RLN
+    style (hash-based identity commitments in a Merkle tree, link tag =
+    hash(scope, secret), Groth16 over BLS12-381). Anonymity then rests on
+    zero knowledge and hashes, and survives a discrete-log or pairing break;
+    only forgery from then on would become possible. BBS is pairing-based,
+    which the NSA's December advisory flags, so the same construction (a daily
+    tree of eligible members) is now the leading candidate for the prober
+    credential too. Not yet decided.
 19. **Traffic bands are self-reported, sort of.** A hub's padded tree size sets
     the synthetic rate and the `REPLAY_ONLY` threshold. A hub that pads less
     to look quiet avoids synthetic probes, but replay and receipts still see
@@ -1206,6 +1402,10 @@ do not fit cleanly. Each is marked in the code where it bites.
     behind the same classes, and the account key may have to be ECDSA P-256 to
     stay in hardware on older phones. That would mean supporting two signature
     algorithms in every verifier.
+    **6 December 2026:** P-256 is now under suspicion (question 31), so it
+    is no longer an acceptable fallback. Hardware keystores do not yet offer
+    ML-DSA either, so "hardware-born" and "post-quantum" currently pull in
+    opposite directions. Open.
 23. **Clock trust** (new). Logs, heads and attestations are dated by the
     device's clock, with five minutes' skew tolerated on attestations. A hub
     with a wrong clock files screenings under the wrong day; one with a clock
@@ -1254,6 +1454,47 @@ do not fit cleanly. Each is marked in the code where it bites.
     being checked, and nothing more happens. Either questions get the same
     queue, which means moderators read members' questions, or a held question
     is simply refused with a reason. Neither is obviously right.
+31. **Post-quantum and "post-AI" migration** (new, 6 December). On 2 December
+    the NSA said frontier AI labs had disclosed weaknesses in some
+    cryptography in use, without naming algorithms; its advisory flags EdDSA,
+    pairing-based cryptography and curves other than P-384/P-521, and some
+    cryptographers read it as pointing at classical attacks on P-256 and
+    X25519. Unconfirmed. Shalim's exposure, highest first:
+    - **X25519** in `SecureChannel` and `SealedBox`: recorded traffic,
+      including sealed replay openings of members' questions, could be read
+      later. Fix: hybrid X25519 + ML-KEM-768. The handshake then no longer
+      fits LoRa, which would resume from keys agreed over Wi-Fi or Bluetooth.
+    - **Ed25519** for every signature: forgery once practical, not
+      retroactive. Fix: hybrid with ML-DSA. Signatures of 2.4–3.3 KB are why
+      cards became a small core plus attachments.
+    - **PSI-CA**: moved to 3072 bits in stage 5a.
+    - ChaCha20-Poly1305, SHA-256, HKDF, Shamir, hash-chain nonces and the
+      RLN arithmetic are unaffected. Shalim uses no RSA.
+
+    ML-KEM and ML-DSA are in the JDK from 24, not 21, and not in Android's
+    providers; the Android build needs BouncyCastle (question 22).
+32. **Who may open a session to ask for a link.** *Decided 10 December:*
+    strangers only over the hub's own Wi-Fi (`HubSessionPolicy`).
+33. **Sparse regions get no proofs.** *Decided 10 December:* rings of at least
+    3 verified hubs, anchored on the three founding hubs, so proofs exist from
+    launch.
+34. **The release key and the root list.** *Decided 10 December:* no single
+    key. Each founding admin holds a founder key, and a root list counts only
+    with signatures from at least 2 of the 3 (`TrustRoots`), in the spirit of
+    the DNS root key ceremonies. One lost or seized key neither freezes nor
+    changes the list. Founder keys are pinned in each release; signed lists
+    can also gossip between releases. **Still open:** how each founder
+    protects their key (a hardware security key is the obvious choice), the
+    written procedure for signing, and what happens if two keys are lost.
+35. **Carrying onboarding requests and replies** (new). The sealed objects
+    exist; a requester who is not in range of the hub needs them carried by
+    store-and-forward gossip. Bounds on how far and how long are open, as is
+    how a requester's device recognises its reply without polling anyone.
+36. **Independence between checkers** (new). Agreed in principle (option (c)):
+    two checks should not come from hubs run by the same people. Searchers
+    cannot check this, because proofs hide which hubs vouched. A checking hub
+    could be asked to attest that its admins onboarded in person somewhere
+    else, but nobody could verify the attestation. Deferred.
 
 ## Building
 
@@ -1267,7 +1508,7 @@ java -XX:-UseBASE64Intrinsics -cp /tmp/shalim-out:/tmp/shalim-test org.shalim.te
 
 Java 17+ (tested on 21). No dependencies: every algorithm comes from the JDK.
 There is no JUnit until Gradle arrives. Until then, `TestRunner` runs every
-`public static void test*()` method in the classes it lists (134 tests). The
+`public static void test*()` method in the classes it lists (159 tests). The
 LAN tests bind TCP and UDP ports on loopback, and the store tests write to a
 temporary directory.
 
@@ -1308,9 +1549,15 @@ What it means here:
 - [x] Hub core on stub models: creation, roster, roles, restrictions, policy, query pipeline, meetings, skills, attestations, retention, encrypted persistence
 - [x] Inter-hub authentication on stub models: link setup, replay, organic and synthetic probes, WebOfTrust, revocation and appeal, provisional status
 - [ ] Decide the open design questions above, especially 1, 5, 6, 15, 16, 21 and 29
-- [ ] Choose the linkable ring signature scheme and the shared skill taxonomy
+- [x] Bonds, bond exchange and proofs, hub-to-hub calls over sync, persisted trust state (stage 5a)
+- [x] Choose the ring construction (Semaphore/RLN style, 6 December 2026)
+- [ ] Implement it (JNI to a Rust Groth16 library), with a trusted-setup ceremony for Shalim's circuit
+- [x] Ship the shared skill taxonomy (40 terms, v1, 10 December 2026)
+- [x] Cards, trust roots, directory and search, withdrawal, onboarding requests (stage 5b)
+- [ ] Founder-key procedures: hardware keys, signing ceremony, loss (question 34)
+- [ ] Post-quantum hybrids: X25519 + ML-KEM-768 sessions, Ed25519 + ML-DSA signatures (question 31)
 - [ ] Choose the anonymous credential scheme (open question 18); the nullifier and PSI-CA are now real code
-- [ ] Persist trust state (links, nonce seeds, ledger, heads, encryption key) and carry audit traffic over sync
+- [x] Persist trust state (links, nonce seeds, ledger, heads, encryption key) and carry audit traffic over sync
 - [ ] Implement and test device key attestation on real Android and iOS devices
 - [ ] Independent review of `org.shalim.crypto` and the log formats
 - [ ] Measure cross-device determinism of the pinned TinyCensor (open question 17)

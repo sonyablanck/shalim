@@ -38,6 +38,17 @@ public final class EncryptionKeyPair {
         return Fingerprints.encryptionKey(publicKey);
     }
 
+    /**
+     * The raw private scalar, for the encrypted trust snapshot only. Nothing
+     * else may call this; the caller wipes the result once written.
+     */
+    public byte[] exportPrivateForStorage() {
+        if (privateKey instanceof java.security.interfaces.XECPrivateKey xec && xec.getScalar().isPresent()) {
+            return xec.getScalar().get();
+        }
+        throw new CryptoException("private key is not exportable");
+    }
+
     byte[] agree(byte[] peerRawPublicKey) {
         return X25519.agree(privateKey, peerRawPublicKey);
     }

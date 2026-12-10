@@ -274,4 +274,36 @@ public class AuditAnomaly {
     public String getExplanation() {
         return explanation;
     }
+
+    // --- persistence (stage 5a) --------------------------------------------
+
+    static void write(org.shalim.transport.Wire.Writer w, AuditAnomaly a) {
+        w.string(a.anomalyId).string(a.runId);
+        TrustWire.en(w, a.kind);
+        TrustWire.en(w, a.attribution);
+        TrustWire.strings(w, a.probeIds);
+        TrustWire.f64(w, a.observedRate);
+        TrustWire.f64(w, a.threshold);
+        TrustWire.f64(w, a.pValue);
+        w.string(a.explanation).instant(a.observedAt);
+        TrustWire.date(w, a.day);
+        w.bool(a.confirmedOnRetry);
+    }
+
+    static AuditAnomaly read(org.shalim.transport.Wire.Reader r) {
+        AuditAnomaly a = new AuditAnomaly();
+        a.anomalyId = r.string(TrustWire.MAX);
+        a.runId = r.string(TrustWire.MAX);
+        a.kind = TrustWire.en(r, Kind.class);
+        a.attribution = TrustWire.en(r, Attribution.class);
+        a.probeIds = new java.util.ArrayList<>(TrustWire.strings(r));
+        a.observedRate = TrustWire.f64(r);
+        a.threshold = TrustWire.f64(r);
+        a.pValue = TrustWire.f64(r);
+        a.explanation = r.string(TrustWire.MAX);
+        a.observedAt = r.instant();
+        a.day = TrustWire.date(r);
+        a.confirmedOnRetry = r.bool();
+        return a;
+    }
 }

@@ -70,6 +70,8 @@ public class HubLog {
         CENSOR_FLAG_UPHELD,
         CENSOR_FLAG_OVERRIDDEN,
         CENSOR_INTEGRITY_FAILED,
+        /** A replica advertised a different censor once; admins are told, members not yet restricted. */
+        CENSOR_DIVERGENCE_REPORTED,
         HUB_FLAGGED_COMPROMISED,
         HUB_FLAG_CLEARED,
         POLICY_CHANGED,

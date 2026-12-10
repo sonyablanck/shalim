@@ -69,7 +69,7 @@ public final class LinkStatement {
     }
 
     public boolean isCurrent(Instant now) {
-        return !now.isBefore(issuedAt.minus(Duration.ofMinutes(10))) && now.isBefore(expiresAt);
+        return !now.isBefore(issuedAt.minus(ClockTolerance.SIGNED_TIMESTAMP_SKEW)) && now.isBefore(expiresAt);
     }
 
     public String getAuthenticatorKeyFingerprint() {
@@ -94,5 +94,9 @@ public final class LinkStatement {
 
     public Instant getExpiresAt() {
         return expiresAt;
+    }
+
+    public String signatureHex() {
+        return signature;
     }
 }

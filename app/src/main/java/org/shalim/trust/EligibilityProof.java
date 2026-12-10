@@ -85,6 +85,10 @@ public class EligibilityProof {
         return nullifier;
     }
 
+    public byte[] getProof() {
+        return proof == null ? null : proof.clone();
+    }
+
     public byte[] getChallenge() {
         return challenge == null ? null : challenge.clone();
     }

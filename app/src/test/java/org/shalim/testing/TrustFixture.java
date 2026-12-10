@@ -107,9 +107,97 @@ public final class TrustFixture {
     }
 
     private void enrol(String userId, String commitment) {
-        String mid = b.hub.getRoster().membershipOf(userId).get().getMembershipId();
-        auditorB.getResponder().getIssuer().enrol(userId, mid, commitment, List.of(new byte[] {1}), new byte[] {2},
+        enrolAt(b, auditorB, userId, commitment);
+    }
+
+    private void enrolAt(HubFixture hub, PeerAuditor auditor, String userId, String commitment) {
+        String mid = hub.hub.getRoster().membershipOf(userId).get().getMembershipId();
+        auditor.getResponder().getIssuer().enrol(userId, mid, commitment, List.of(new byte[] {1}), new byte[] {2},
                 clock.instant());
+    }
+
+    // --- the reverse direction: B's admin checks A (stage 5a, for bonds) ----
+
+    public final byte[] reverseSecret = EpochNullifier.newSecret();
+    public ProberCredentials reverseWallet;
+
+    /**
+     * Makes B's admin an ordinary, enrolled member of A, gives A nine more
+     * ordinary members, and waits out the membership age. Call once, then
+     * {@link #setUpReverse}.
+     */
+    public void enableReverse() {
+        reverseWallet = new ProberCredentials(scheme);
+        String bAdmin = b.admin.fingerprint();
+        a.admin().admit(a.admin.fingerprint(), bAdmin, Role.MEMBER, null, null, null, false);
+        enrolAt(a, auditorA, bAdmin, EpochNullifier.commitment(reverseSecret));
+        for (int i = 0; i < 9; i++) {
+            String m = a.newMember(Role.MEMBER);
+            enrolAt(a, auditorA, m, EpochNullifier.commitment(EpochNullifier.newSecret()));
+        }
+        clock.advance(Duration.ofDays(28));
+        refreshBoth();
+    }
+
+    /**
+     * Runs A's admin-overlap check with B, as the start of a daily run does.
+     * Tests that present to B directly call this first.
+     */
+    public void overlapCheck() {
+        byte[] exp = org.shalim.trust.AdminOverlapCheck.newExponent();
+        List<String> admins = a.hub.getRoster().getMemberships().stream()
+                .filter(m -> m.getRole() == Role.ADMIN).map(org.shalim.identity.Membership::getUserId).toList();
+        List<byte[]> theirs = auditorB.getResponder().overlapRound1(a.hubKey.fingerprint(),
+                org.shalim.trust.AdminOverlapCheck.blindOwnAdmins(admins, exp));
+        auditorB.getResponder().overlapRound2(a.hubKey.fingerprint(),
+                org.shalim.trust.AdminOverlapCheck.doubleBlind(theirs, exp));
+    }
+
+    public AuthLink setUpReverse() {
+        AuthLink link = auditorB.setUpAuthentication(auditorA.getResponder(), b.admin.fingerprint(), reverseWallet,
+                true, now());
+        if (link != null) {
+            auditorA.getResponder().approve(b.hubKey.fingerprint(), a.admin.fingerprint(), now());
+        }
+        return link;
+    }
+
+    /** Both directions: today's credentials, from whichever hubs issue them. */
+    private void refreshBoth() {
+        refreshCredential();
+        if (reverseWallet != null) {
+            MemberCredential c = auditorA.getResponder().getIssuer().issue(b.admin.fingerprint(), a.hub.getRoster(),
+                    a.hubKey, today());
+            if (c != null) {
+                reverseWallet.store(c.holding(reverseSecret));
+            }
+        }
+    }
+
+    /** One day with both hubs screening, then each auditing the other. */
+    public void dayBoth(int screenings) {
+        for (int i = 0; i < screenings; i++) {
+            screenAtB(i % 2 == 0 ? "lathe lesson " + i : "seed swap " + i, CensorEngine.Surface.HUB_QUERY);
+            screenAtA(i % 2 == 0 ? "bike repair " + i : "sewing circle " + i);
+        }
+        clock.advance(Duration.ofDays(1));
+        refreshBoth();
+        Map<String, LinkPeer> toB = new HashMap<>();
+        toB.put(b.hubKey.fingerprint(), auditorB.getResponder());
+        auditorA.runDaily(today(), now(), toB, u -> wallet);
+        Map<String, LinkPeer> toA = new HashMap<>();
+        toA.put(a.hubKey.fingerprint(), auditorA.getResponder());
+        auditorB.runDaily(today(), now(), toA, u -> reverseWallet);
+    }
+
+    public void screenAtA(String text) {
+        Verdict v = a.runtime.getCensor().assess(text, CensorEngine.Surface.HUB_QUERY);
+        a.runtime.commitScreening(text, v, CensorEngine.Surface.HUB_QUERY,
+                v.getDecision() == CensorEngine.Decision.ALLOW ? "answered" : "refused", now());
+    }
+
+    public AuthLink reverseLink() {
+        return auditorB.getWeb().outboundTo(a.hubKey.fingerprint());
     }
 
     public LocalDate today() {
