@@ -13,7 +13,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import org.shalim.crypto.Bytes;
@@ -35,7 +34,8 @@ import org.shalim.hub.NetworkClaimService;
  * <ul>
  *   <li>Answers on every transport it is given: {@link SecureChannel}
  *       handshakes as responder, sealed sync messages, claim queries (when it
- *       is a hub instance with a claim), beacons and public cards.</li>
+ *       is a hub instance with a claim), beacons and, from 15 December 2026,
+ *       cards offered by hubs inside sessions ({@link #gossipTo}).</li>
  *   <li>{@link #syncWith}: handshake, HELLO both ways carrying log head and
  *       censor pin, then each side sends the log entries the other lacks, in
  *       frames that fit the transport. Entries are merged only if the pins
@@ -71,11 +71,15 @@ public class SyncService implements Transport.FrameListener {
         /** A single short meeting request. Fits on LoRa at SF7–8. */
         MEETING_REQUEST(200, false, false, false),
         /**
-         * Public discovery cards. Small enough for Bluetooth mesh, and
-         * deliberately gossiped rather than fetched: a card requested on demand
-         * would tell its hub that someone nearby was looking for it.
+         * Public discovery cards, hub to hub, inside an authenticated session
+         * (15 December 2026; before that, broadcast to anyone in range). Still
+         * pushed rather than fetched: a card requested on demand would tell
+         * its hub that someone was looking for it. One card (511 bytes) plus
+         * the inner type byte and the session overhead (33) is 545 bytes, so
+         * this needs Wi-Fi or cellular. It does not fit a 512-byte Bluetooth
+         * mesh frame, and never fitted LoRa.
          */
-        CARD_GOSSIP(512, false, false, true),
+        CARD_GOSSIP(545, false, false, false),
         /** Recent log entries. Needs Bluetooth mesh or better. */
         LOG_DELTA(512, false, false, false),
         /**
@@ -148,7 +152,7 @@ public class SyncService implements Transport.FrameListener {
     private volatile Signer claimKey;
     private volatile byte[] claimSalt;
 
-    private volatile Consumer<byte[]> cardSink = c -> { };
+    private volatile CardSink cardSink = (sender, item) -> false; // fail closed: no sink, no cards
     private volatile BiConsumer<PeerEndpoint, Delivery> deliverySink = (p, d) -> { };
     private volatile PeerCallHandler peerCallHandler;
     private final java.util.concurrent.atomic.AtomicLong nextCallId = new java.util.concurrent.atomic.AtomicLong(1);
@@ -246,9 +250,22 @@ public class SyncService implements Transport.FrameListener {
         return this;
     }
 
-    public SyncService onCard(Consumer<byte[]> sink) {
-        this.cardSink = sink;
+    /**
+     * Takes gossiped cards and proofs. Only hub instances should install one:
+     * a service with no sink refuses every card. The sink is told which
+     * authenticated key offered the item and returns whether it kept it, so
+     * the decision about who may offer what stays with the caller (see
+     * {@code discovery.GossipPolicy}).
+     */
+    public SyncService onCard(CardSink sink) {
+        this.cardSink = sink == null ? (sender, item) -> false : sink;
         return this;
+    }
+
+    /** Receives one gossiped item with the authenticated key of the session it arrived on. */
+    @FunctionalInterface
+    public interface CardSink {
+        boolean accept(String senderKeyFingerprint, byte[] item);
     }
 
     public SyncService onDelivery(BiConsumer<PeerEndpoint, Delivery> sink) {
@@ -384,7 +401,7 @@ public class SyncService implements Transport.FrameListener {
     /** Sends one small payload (a meeting request) over an authenticated session. */
     public boolean deliver(PeerEndpoint peer, Job job, byte[] payload) {
         if (job != Job.MEETING_REQUEST) {
-            throw new IllegalArgumentException("deliver() carries meeting requests; cards go through gossip()");
+            throw new IllegalArgumentException("deliver() carries meeting requests; cards go through gossipTo()");
         }
         Transport t = transportFor(peer);
         if (t == null || !job.fits(t)) {
@@ -452,11 +469,28 @@ public class SyncService implements Transport.FrameListener {
         return null;
     }
 
-    /** Gossips a public card to whoever is in range. */
-    public boolean gossip(byte[] card) {
-        Transport t = selectTransport(Job.CARD_GOSSIP);
-        byte[] frame = Bytes.concat(new byte[] {(byte) MessageType.CARD}, card);
-        return t != null && frame.length <= t.maxBroadcastBytes() && t.broadcast(frame);
+    /**
+     * Offers one card or proof to one hub over an authenticated session.
+     * There is no broadcast: only a hub that this service's {@code authorise}
+     * lets in can be offered anything, and the receiver decides whether it
+     * wants it. False if no transport can carry it, the session fails, or the
+     * item is too big.
+     */
+    public boolean gossipTo(PeerEndpoint hub, byte[] item) {
+        Transport t = transportFor(hub);
+        if (t == null || !Job.CARD_GOSSIP.fits(t) || item == null || item.length == 0) {
+            return false;
+        }
+        byte[] inner = Bytes.concat(new byte[] {(byte) MessageType.CARD_ITEM}, item);
+        if (inner.length + SecureChannel.Session.overhead() > t.maxPayloadBytes()) {
+            return false;
+        }
+        try {
+            Exchange ex = ensureSession(hub, t);
+            return t.send(hub, ex.session.seal(inner));
+        } catch (SecureChannel.ChannelException | TimeoutException e) {
+            return false;
+        }
     }
 
     // --- guest presence ---------------------------------------------------
@@ -540,7 +574,6 @@ public class SyncService implements Transport.FrameListener {
                 case MessageType.SEALED -> onSealed(from, frame);
                 case MessageType.CLAIM_QUERY -> onClaimQuery(from, via, frame);
                 case MessageType.BEACON -> onBeacon(from, frame);
-                case MessageType.CARD -> cardSink.accept(java.util.Arrays.copyOfRange(frame, 1, frame.length));
                 default -> {
                     // CLAIM_ANSWER is for ClaimQueryClient; anything else is unknown. Dropped.
                 }
@@ -706,6 +739,8 @@ public class SyncService implements Transport.FrameListener {
                 case MessageType.DELIVERY -> onDelivery(r);
                 case MessageType.PEER_CALL -> onPeerCall(r, inner);
                 case MessageType.PEER_REPLY -> onPeerReply(r, inner);
+                case MessageType.CARD_ITEM -> cardSink.accept(session.remoteFingerprint(),
+                        java.util.Arrays.copyOfRange(inner, 1, inner.length));
                 default -> throw new Wire.WireException("unknown inner message");
             }
         }

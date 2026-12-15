@@ -20,9 +20,21 @@ import org.shalim.trust.VerifierRing;
 import org.shalim.trust.Vouching;
 
 /**
- * The cards this device holds, and hub search over them. Everything runs on
- * the device; no hub is ever asked anything, and a hub filtered out is shown
+ * The cards held, and hub search over them. Search runs on the searching
+ * device; no hub is ever asked anything, and a hub filtered out is shown
  * nothing and told nothing.
+ *
+ * <h2>Two roles (decided 15 December 2026)</h2>
+ * <p>Gossip runs between hubs only. A <b>hub</b> directory takes gossiped
+ * items from other hubs ({@link #accept}), re-screens every card with that
+ * hub's own TinyCensor, and can hand its screened copy to member and guest
+ * devices in bulk ({@link #replicaItems}), never in answer to a query, so a
+ * hub still learns nothing about what a device is looking for. A
+ * <b>device</b> directory ({@link #forDevice}) runs no model: it takes the
+ * replica from a hub ({@link #acceptFromHub}), checks every signature and
+ * proof itself, works out the verified set itself and searches locally.
+ * What a device takes on trust from its hub is the screening of names and
+ * descriptions, and nothing else.
  *
  * <h2>Search levels (decided 10 December 2026)</h2>
  * <ul>
@@ -59,6 +71,7 @@ public final class HubDirectory implements Vouching.VerifierDirectory {
 
     private final RingSignatureScheme scheme;
     private final CensorEngine censor;
+    private final boolean deviceReplica;
     private TrustRoots roots;
     private final Map<String, HubCard> cards = new LinkedHashMap<>();
     private final Map<String, List<byte[]>> rawProofs = new HashMap<>(); // subject fp -> items
@@ -68,12 +81,27 @@ public final class HubDirectory implements Vouching.VerifierDirectory {
     /**
      * @param roots  the verified root list from this release; may be replaced by a newer one
      * @param scheme the ring scheme; null means no proof is ever counted (fail closed)
-     * @param censor this device's own TinyCensor, which re-screens every card
+     * @param censor this hub's own TinyCensor, which re-screens every gossiped card; null
+     *               means no card is ever taken (fail closed)
      */
     public HubDirectory(TrustRoots roots, RingSignatureScheme scheme, CensorEngine censor) {
+        this(roots, scheme, censor, false);
+    }
+
+    /** A device's directory: no model, fed only by its hub's replica through {@link #acceptFromHub}. */
+    public static HubDirectory forDevice(TrustRoots roots, RingSignatureScheme scheme) {
+        return new HubDirectory(roots, scheme, null, true);
+    }
+
+    private HubDirectory(TrustRoots roots, RingSignatureScheme scheme, CensorEngine censor, boolean deviceReplica) {
         this.roots = roots;
         this.scheme = scheme;
         this.censor = censor;
+        this.deviceReplica = deviceReplica;
+    }
+
+    public boolean isDeviceReplica() {
+        return deviceReplica;
     }
 
     /** Installs a newer root list. An older or equal version is ignored. */
@@ -88,13 +116,60 @@ public final class HubDirectory implements Vouching.VerifierDirectory {
 
     // --- receiving gossip ----------------------------------------------------
 
-    /** Takes one gossiped item: a core card or a proof. True if kept. */
+    /**
+     * Takes one item gossiped by another hub: a core card or a proof. A
+     * card is kept only if this hub's own TinyCensor allows it. True if kept.
+     * A device directory takes nothing this way.
+     */
     public synchronized boolean accept(byte[] item, Instant now) {
+        return !deviceReplica && ingest(item, now);
+    }
+
+    /**
+     * Takes one item of the replica a device's own hub served it. Signatures,
+     * bounds and proofs are checked here; the card's name and description are
+     * not re-screened, because the hub already screened them. Only a device
+     * directory takes items this way: a hub must screen for itself.
+     */
+    public synchronized boolean acceptFromHub(byte[] item, Instant now) {
+        return deviceReplica && ingest(item, now);
+    }
+
+    private boolean ingest(byte[] item, Instant now) {
         return switch (CardGossip.kindOf(item)) {
-            case CardGossip.KIND_CORE -> acceptCard(HubCard.received(item, censor, now), now);
+            case CardGossip.KIND_CORE -> acceptCard(
+                    deviceReplica ? HubCard.receivedFromOwnHub(item, now) : HubCard.received(item, censor, now), now);
             case CardGossip.KIND_PROOF -> acceptProofItem(item);
             default -> false;
         };
+    }
+
+    /**
+     * Everything this hub holds that a member's or guest's device should
+     * have: each card within retention, and each proof not known to be
+     * expired. Served whole and unasked-for, never filtered by anything the
+     * device wants, so the hub learns nothing about what is searched. Empty
+     * for a device directory, which never serves anyone.
+     */
+    public synchronized List<byte[]> replicaItems(Instant now) {
+        List<byte[]> out = new ArrayList<>();
+        if (deviceReplica) {
+            return out;
+        }
+        for (HubCard c : cards.values()) {
+            if (!c.getIssuedAt().plus(RETENTION).isBefore(now)) {
+                out.add(c.encode());
+            }
+        }
+        for (List<byte[]> list : rawProofs.values()) {
+            for (byte[] item : list) {
+                VerificationProof p = CardGossip.decodeProof(item, this::expand);
+                if (p == null || p.isCurrent(now)) {
+                    out.add(item.clone());
+                }
+            }
+        }
+        return out;
     }
 
     private boolean acceptCard(HubCard card, Instant now) {

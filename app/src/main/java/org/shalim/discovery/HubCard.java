@@ -180,12 +180,40 @@ public final class HubCard {
     }
 
     /**
-     * Decodes a received card and checks its signature and bounds. Null if
-     * anything is wrong, it was issued in the future, or this device's own
-     * TinyCensor does not allow its name or description. Staleness is not a
-     * reason to refuse; see {@link #isStale}.
+     * Decodes a card gossiped to this hub and checks its signature and
+     * bounds. Null if anything is wrong, it was issued in the future, or this
+     * hub's own TinyCensor does not allow its name or description. Staleness
+     * is not a reason to refuse; see {@link #isStale}.
      */
     public static HubCard received(byte[] bytes, CensorEngine censor, Instant now) {
+        HubCard card = decode(bytes, now);
+        return card != null && screened(censor, card.name, card.description) ? card : null;
+    }
+
+    /**
+     * Decodes a card a device got from its own hub's replica: signature and
+     * bounds only, with no model run here. The hub that served it has already
+     * screened it (stage 6: gossip runs between hubs, and only hubs screen),
+     * so a device trusts its hub's screening and nothing else about the card.
+     */
+    public static HubCard receivedFromOwnHub(byte[] bytes, Instant now) {
+        return decode(bytes, now);
+    }
+
+    /**
+     * The issuer fingerprint a gossiped core card claims, read without
+     * checking anything. Only for deciding who may offer it; the card itself
+     * is verified when it is taken. Null if it is not a well-formed core card.
+     */
+    public static String claimedIssuer(byte[] item) {
+        if (item == null || item.length < 34 || item.length > MAX_ENCODED_BYTES
+                || (item[0] & 0xff) != CardGossip.KIND_CORE || (item[1] & 0xff) != VERSION) {
+            return null;
+        }
+        return Fingerprints.signingKey(java.util.Arrays.copyOfRange(item, 2, 34));
+    }
+
+    private static HubCard decode(byte[] bytes, Instant now) {
         try {
             Wire.Reader r = Wire.reader(bytes);
             if (r.u8() != CardGossip.KIND_CORE || r.u8() != VERSION || bytes.length > MAX_ENCODED_BYTES) {
@@ -226,10 +254,7 @@ public final class HubCard {
             }
             HubCard card = new HubCard(pub, onboarding, commitment, name, description, skills, lat, lon, created,
                     issued, onboard, sig);
-            if (!Ed25519.verify(pub, card.payload(), sig) || !screened(censor, name, description)) {
-                return null;
-            }
-            return card;
+            return Ed25519.verify(pub, card.payload(), sig) ? card : null;
         } catch (Wire.WireException | IllegalArgumentException | java.time.DateTimeException e) {
             return null;
         }

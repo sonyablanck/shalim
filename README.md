@@ -421,8 +421,8 @@ the user id is derived from the key and so has to come after it.
   belong to stage 4, which will use `SecureChannel` and the same framing.
 - **`BLUETOOTH_PROXIMITY` and `MEMBER_VOUCHED` attachment.** They fail closed:
   the first needs a BLE beacon, the second signed vouches (stage 3).
-- **Card format.** `gossip()` carries opaque bytes until stage 5 defines
-  signed cards.
+- **Card format.** Settled in stage 5b; cards now travel hub to hub with
+  `gossipTo()` (15 December 2026).
 
 ## Hub core (18 November 2026, stage 3)
 
@@ -742,7 +742,7 @@ began by reworking part of 5a.
 | `trust.HubSessionPolicy` (new) | Question 32: its own key always, linked hubs over any transport, strangers only over Wi-Fi |
 | `transport.SyncService` | `authorisingBy(fingerprint, transport kind)`; `onCensorDivergence`, raised when a replica advertises a different pin |
 | `hub.CensorIntegrity`, `HubAdministration` | Two-step divergence: first report flagged to admins (`PEER_DIVERGENCE_REPORTED`), confirmation by a second replica or the same one an hour later restricts; reports lapse after 7 days |
-| `discovery.HubCard` | Rewritten as real code: signed core in one frame; name, 150-character description, up to 3 skills, map point to about 1 km, onboarding key, ring commitment, creation date; re-screened by every receiving device |
+| `discovery.HubCard` | Rewritten as real code: signed core in one frame; name, 150-character description, up to 3 skills, map point to about 1 km, onboarding key, ring commitment, creation date; re-screened by every receiving hub (changed 15 December 2026; see below) |
 | `discovery.CardGossip` (new) | Core cards and compact proofs in the same frame type; ring members as 12-byte fingerprint prefixes |
 | `discovery.HubDirectory` | Rewritten as real code: holds cards and proofs (proofs kept raw, so one arriving before its ring's cards still counts later), the verified set, search by distance, level, skill and words, poster codes |
 | `discovery.SkillTaxonomy`, `CardSkills` (new) | The 40-term taxonomy v1; the card's three best-attested skills, resources and members counted together, at least 3 attestations each |
@@ -753,7 +753,9 @@ began by reworking part of 5a.
 1. **The card no longer references its proofs.** Proofs authenticate
    themselves (the subject is inside the signed proof), so the "attachments by
    hash" plan was unnecessary: the core stays unchanged while proofs refresh.
-2. **Every device re-screens every card** with its own TinyCensor. A hub that
+2. **Every receiving hub re-screens every card** with its own TinyCensor
+   (changed 15 December 2026: it was every device until gossip became hub to
+   hub; see "Gossip between hubs only"). A hub that
    tampers with its own censor cannot get a description past anyone else's.
 3. **Card skills include members' skills again,** reversing the stage 1
    rule that card themes came from resources only. The card shows the three
@@ -793,6 +795,42 @@ began by reworking part of 5a.
 - **Wiring into the runtime loop:** `HubSessionPolicy`, `onCensorDivergence`,
   card issuing and directory feeding are in place but not yet connected in
   `HubRuntime`; that belongs with the client in stage 7.
+
+### Gossip between hubs only (15 December 2026, stage 6 preparation)
+
+Stage 6 puts TinyCensor, TinyProber and the Matchmaker on hubs, so cards no
+longer need to reach, or be screened on, a member's device.
+
+- **Cards and proofs travel only inside authenticated hub-to-hub sessions**
+  (`SyncService.gossipTo`, inner message `CARD_ITEM`). There is no broadcast:
+  the old unauthenticated `CARD` frame (0x21) is retired and dropped on
+  receipt. A `SyncService` with no `onCard` sink takes no cards at all.
+- **`discovery.GossipPolicy`** decides who may offer what. This hub, a hub it
+  is linked with, and any hub verified as this hub counts verification
+  (roots included) may offer any card or proof. Every other session may
+  offer only its own card, so a new hub can introduce itself but cannot relay
+  other hubs' cards or any proof. `HubSessionPolicy` still decides which
+  sessions exist at all (strangers only over Wi-Fi).
+- **The receiving hub re-screens.** `HubDirectory.accept` verifies the card
+  and runs this hub's own TinyCensor on it. Probing the hub's censor now also
+  covers what it lets into the directory, not only member queries.
+- **Devices keep searching locally.** A device holds `HubDirectory.forDevice`,
+  which runs no model and refuses raw gossip. It takes the replica its own
+  hub serves (`replicaItems`, `acceptFromHub`), checks every signature and
+  proof itself, works out the verified set itself and searches with no network
+  call. The hub serves the whole replica unasked, never in answer to a query,
+  so it still learns nothing about what a device is looking for. What a device
+  takes on trust from its hub is the screening of names and descriptions, and
+  nothing else.
+- **Cost: a card no longer fits Bluetooth mesh.** One card (511 bytes) plus
+  the inner type byte and 33 bytes of session overhead is 545 bytes, over the
+  512-byte mesh frame. It never fitted LoRa. Card gossip therefore needs
+  Wi-Fi or cellular between hubs, and phones no longer carry cards between
+  hubs as data mules.
+
+New open questions: 37 to 39 below. Not yet built: the wire for a device to
+fetch its hub's replica (client work, stage 7), and the wiring of
+`GossipPolicy.sink` into `HubRuntime`.
 
 ## Current architecture boundary
 
@@ -1205,7 +1243,7 @@ cards, which is why cards are pruned and panic-wiped.
 ## Open design questions (September 2026 revision)
 
 Questions 31–33 were added on 6 December with stage 5a and the crypto review,
-34–36 on 10 December with stage 5b.
+34–36 on 10 December with stage 5b, 37–39 on 15 December with hub-only gossip.
 Updated 30 September for the prober changes: question 2 is largely addressed,
 4, 7 and 11 have moved, and 15–20 are new. Questions 21–23 were added on 29
 October when the primitives were built, and 24–27 the same day with the
@@ -1495,6 +1533,24 @@ do not fit cleanly. Each is marked in the code where it bites.
     cannot check this, because proofs hide which hubs vouched. A checking hub
     could be asked to attest that its admins onboarded in person somewhere
     else, but nobody could verify the attestation. Deferred.
+37. **How a device gets the replica, and how a first-time user gets any**
+    (new, 15 December). A device with a hub fetches the whole replica from it
+    over Wi-Fi or cellular. A new user has no hub. The likely answer is a
+    guest session over the Wi-Fi of any hub in range (`HubSessionPolicy`
+    already lets strangers in over Wi-Fi), plus the founding hubs' cards
+    shipped with each release. Open: whether guests may fetch, how often, and
+    whether a replica fetch is itself a signal worth hiding.
+38. **A long outage stops verification** (new, 15 December). Without Wi-Fi or
+    cellular between hubs, no card or proof gossips, and a proof lasts about
+    four days (an epoch plus a day's grace). After that, counts fall to zero
+    and search shows only founding hubs until connectivity returns. The same
+    thing happened before when no phone carried cards; hub-only gossip makes
+    it more likely. Open: a longer grace period when every hub is silent
+    together, which would need a way to tell an outage from a mass withdrawal.
+39. **Question 35 under hub-only gossip** (new, 15 December). Carrying a
+    sealed onboarding request or reply by store-and-forward can no longer use
+    devices as carriers of cards. Sealed objects are not cards, so devices may
+    still carry them, but that needs its own bounds and its own rules.
 
 ## Building
 
@@ -1508,7 +1564,7 @@ java -XX:-UseBASE64Intrinsics -cp /tmp/shalim-out:/tmp/shalim-test org.shalim.te
 
 Java 17+ (tested on 21). No dependencies: every algorithm comes from the JDK.
 There is no JUnit until Gradle arrives. Until then, `TestRunner` runs every
-`public static void test*()` method in the classes it lists (159 tests). The
+`public static void test*()` method in the classes it lists (162 tests). The
 LAN tests bind TCP and UDP ports on loopback, and the store tests write to a
 temporary directory.
 

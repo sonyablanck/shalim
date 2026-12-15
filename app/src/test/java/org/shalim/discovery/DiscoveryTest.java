@@ -1,5 +1,6 @@
 package org.shalim.discovery;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -8,11 +9,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.shalim.crypto.SoftwareSigner;
 import org.shalim.ml.CensorEngine;
 import org.shalim.ml.stub.FixedCensor;
 import org.shalim.testing.Check;
 import org.shalim.testing.OpenRingScheme;
+import org.shalim.transport.InMemoryNetwork;
+import org.shalim.transport.PeerEndpoint;
+import org.shalim.transport.SyncService;
+import org.shalim.transport.TransportProfile;
 import org.shalim.trust.TrustRoots;
 import org.shalim.trust.VerificationProof;
 import org.shalim.trust.VerifierRing;
@@ -112,7 +118,7 @@ public final class DiscoveryTest {
                 LocalDate.of(2026, 12, 1), false, null, null), censor, T), "skills must be taxonomy terms");
     }
 
-    public static void testEveryDeviceReScreensACard() {
+    public static void testEveryReceivingHubReScreensACard() {
         SoftwareSigner k = SoftwareSigner.generate();
         HubCard card = HubCard.issue(k, new HubCard.Content("Workshop", "forbidden goods here", List.of(),
                 50.0, 0.0, LocalDate.of(2026, 12, 1), false, null, null), new FixedCensor(), T);
@@ -126,9 +132,12 @@ public final class DiscoveryTest {
         HubCard slipped = HubCard.issue(k, new HubCard.Content("Workshop", "forbidden goods here", List.of(),
                 50.0, 0.0, LocalDate.of(2026, 12, 1), false, null, null), permissive, T);
         Check.notNull(slipped, "a hub whose own censor lets it through can issue it");
-        Check.isNull(HubCard.received(slipped.encode(), censor(), T), "but no other device will show it");
+        Check.isNull(HubCard.received(slipped.encode(), censor(), T), "but no other hub will take it");
         Check.isNull(HubCard.received(slipped.encode(), censor(), T.minus(Duration.ofHours(1))),
                 "nor one dated in the future");
+        HubDirectory receiving = new HubDirectory(null, new OpenRingScheme(), censor());
+        Check.isFalse(receiving.accept(slipped.encode(), T), "a receiving hub's directory refuses it too");
+        Check.equal(0, receiving.replicaItems(T).size(), "so it never reaches a device's replica");
     }
 
     // --- roots and the verified set ---------------------------------------------
@@ -237,6 +246,173 @@ public final class DiscoveryTest {
         }
         Check.isTrue(d.verified(T).isVerified(x), "counted once the cards arrive");
         Check.isTrue(n.vouch(a, x, a, b, c).length <= HubCard.MAX_ENCODED_BYTES, "a proof fits one frame");
+    }
+
+
+    // --- gossip between hubs only (15 December 2026) ---------------------------------
+
+    private static void waitUntil(java.util.function.BooleanSupplier condition) {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting");
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private static SyncService hubService(InMemoryNetwork.InMemoryTransport t, SoftwareSigner key) {
+        return new SyncService("hub", List.of(t), key, null, Clock.systemUTC()).withTimeout(Duration.ofSeconds(2))
+                .authorising(fp -> true).attach();
+    }
+
+    private static PeerEndpoint peer(InMemoryNetwork.InMemoryTransport from, String address) {
+        return from.discoverPeers().stream().filter(e -> e.getAddress().equals(address)).findFirst().get();
+    }
+
+    public static void testGossipTravelsOnlyInsideSessionsBetweenHubs() {
+        Net n = new Net();
+        String a = n.hub("Alpha", 50.85, List.of());
+        String b = n.hub("Beta", 50.86, List.of());
+        String c = n.hub("Gamma", 50.87, List.of());
+        String x = n.hub("New hub", 50.88, List.of());
+        String z = n.hub("Stranger", 50.89, List.of());
+        InMemoryNetwork net = new InMemoryNetwork(Clock.systemUTC());
+        InMemoryNetwork.InMemoryTransport tA = net.join("A", TransportProfile.wifi(false));
+        InMemoryNetwork.InMemoryTransport tB = net.join("B", TransportProfile.wifi(false));
+        InMemoryNetwork.InMemoryTransport tZ = net.join("Z", TransportProfile.wifi(false));
+        try {
+            HubDirectory dirB = new HubDirectory(n.roots(a, b, c), n.scheme, n.censor);
+            GossipPolicy policy = new GossipPolicy(b, fp -> false, dirB, Clock.fixed(T, java.time.ZoneOffset.UTC));
+            AtomicInteger reached = new AtomicInteger();
+            SyncService atB = hubService(tB, n.keys.get(b)).onCard((sender, item) -> {
+                reached.incrementAndGet();
+                return policy.sink().accept(sender, item);
+            });
+            SyncService atA = hubService(tA, n.keys.get(a));
+            SyncService atZ = hubService(tZ, n.keys.get(z));
+
+            // A hub nobody has met may introduce itself, and only itself.
+            Check.isTrue(atZ.gossipTo(peer(tZ, "B"), n.cards.get(z).encode()), "a stranger can send its own card");
+            waitUntil(() -> dirB.size() == 1);
+            Check.isTrue(atZ.gossipTo(peer(tZ, "B"), n.cards.get(x).encode()), "and can try to send another's");
+            Check.isTrue(atZ.gossipTo(peer(tZ, "B"), n.vouch(a, x, a, b, c)), "or a proof");
+            waitUntil(() -> reached.get() == 3);
+            Check.equal(1, dirB.size(), "but a stranger relays nothing: only its own card was kept");
+            Check.isNull(dirB.cardFor(x), "the other hub's card was refused");
+            Check.isFalse(dirB.verified(T).isVerified(z), "and introducing itself verifies nobody");
+
+            // A founding hub, once its card is held, may relay: that is how gossip spreads.
+            Check.isTrue(atA.gossipTo(peer(tA, "B"), n.cards.get(a).encode()), "a founder introduces itself");
+            waitUntil(() -> dirB.size() == 2);
+            Check.isTrue(dirB.verified(T).isVerified(a), "and is now a verified hub here");
+            Check.isTrue(atA.gossipTo(peer(tA, "B"), n.cards.get(x).encode()), "then offers another hub's card");
+            Check.isTrue(atA.gossipTo(peer(tA, "B"), n.vouch(a, x, a, b, c)), "and a proof");
+            waitUntil(() -> dirB.cardFor(x) != null);
+            Check.isTrue(dirB.cardFor(x) != null, "a verified hub's relay is taken");
+
+            // The retired broadcast frame is dropped, and Bluetooth mesh and LoRa cannot carry a card.
+            int before = reached.get();
+            byte[] legacy = new byte[1 + n.cards.get(c).encode().length];
+            legacy[0] = 0x21;
+            System.arraycopy(n.cards.get(c).encode(), 0, legacy, 1, legacy.length - 1);
+            tA.broadcast(legacy);
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            Check.equal(before, reached.get(), "an unauthenticated broadcast never reaches the sink");
+            Check.isNull(dirB.cardFor(c), "and holds nothing");
+            InMemoryNetwork.InMemoryTransport bt = net.join("BT", TransportProfile.bluetoothMesh());
+            InMemoryNetwork.InMemoryTransport lora = net.join("LORA", TransportProfile.lora(9));
+            Check.isTrue(SyncService.Job.CARD_GOSSIP.fits(tA), "a card fits Wi-Fi");
+            Check.isFalse(SyncService.Job.CARD_GOSSIP.fits(bt), "not a 512-byte Bluetooth mesh frame, with session overhead");
+            Check.isFalse(SyncService.Job.CARD_GOSSIP.fits(lora), "and not LoRa");
+            bt.close();
+            lora.close();
+        } finally {
+            tA.close();
+            tB.close();
+            tZ.close();
+        }
+    }
+
+    public static void testAServiceWithNoSinkTakesNoCards() {
+        Net n = new Net();
+        String a = n.hub("Alpha", 50.85, List.of());
+        InMemoryNetwork net = new InMemoryNetwork(Clock.systemUTC());
+        InMemoryNetwork.InMemoryTransport tA = net.join("A", TransportProfile.wifi(false));
+        InMemoryNetwork.InMemoryTransport tD = net.join("D", TransportProfile.wifi(false));
+        try {
+            SyncService atA = hubService(tA, n.keys.get(a));
+            SyncService atDevice = hubService(tD, SoftwareSigner.generate());
+            Check.isTrue(atA.gossipTo(peer(tA, "D"), n.cards.get(a).encode()), "sent");
+            Check.equal(0, atDevice.getInboundOutcomes().size(), "a device service has no card sink and keeps nothing");
+            HubDirectory device = HubDirectory.forDevice(n.roots(a), n.scheme);
+            Check.isFalse(device.accept(n.cards.get(a).encode(), T), "and a device directory refuses raw gossip");
+            Check.equal(0, device.size(), "so nothing is held");
+        } finally {
+            tA.close();
+            tD.close();
+        }
+    }
+
+    public static void testADeviceTakesItsHubsReplicaAndSearchesLocally() {
+        Net n = new Net();
+        String a = n.hub("Alpha", 50.85, List.of());
+        String b = n.hub("Beta", 50.86, List.of());
+        String c = n.hub("Gamma", 50.87, List.of());
+        String x = n.hub("New hub", 50.88, List.of());
+        TrustRoots roots = n.roots(a, b, c);
+        HubDirectory hub = n.directory(roots);
+        Check.isTrue(hub.accept(n.vouch(a, x, a, b, c), T), "one check");
+        Check.isTrue(hub.accept(n.vouch(b, x, a, b, c), T), "and another");
+        List<byte[]> replica = hub.replicaItems(T);
+        Check.equal(4 + 2, replica.size(), "four cards and two proofs, whatever anyone searched for");
+
+        HubDirectory device = HubDirectory.forDevice(roots, n.scheme);
+        Check.isTrue(device.isDeviceReplica(), "a device directory");
+        for (byte[] item : replica) {
+            Check.isTrue(device.acceptFromHub(item, T), "the replica is taken");
+        }
+        HubDirectory.Query q = HubDirectory.Query.near(50.86, 0.57);
+        List<String> fromHub = hub.search(q, T).stream().map(r -> r.card().getName()).toList();
+        List<String> onDevice = device.search(q, T).stream().map(r -> r.card().getName()).toList();
+        Check.equal(fromHub, onDevice, "the device finds the same hubs, by its own search");
+        Check.isTrue(onDevice.contains("New hub"), "including the one two founders check");
+        Check.equal(0, device.replicaItems(T).size(), "a device never serves a replica on");
+        Check.isFalse(hub.acceptFromHub(replica.get(0), T), "and a hub never takes an unscreened replica");
+
+        byte[] tampered = replica.get(0).clone();
+        tampered[40] ^= 1;
+        Check.isFalse(HubDirectory.forDevice(roots, n.scheme).acceptFromHub(tampered, T),
+                "a device still checks signatures itself");
+        HubDirectory empty = HubDirectory.forDevice(roots, n.scheme);
+        for (byte[] item : replica) {
+            if (CardGossip.kindOf(item) == CardGossip.KIND_PROOF) {
+                empty.acceptFromHub(item, T);
+            }
+        }
+        Check.equal(0, empty.search(q, T).size(), "proofs with no cards make nothing verified or findable");
+
+        FixedCensor permissive = new FixedCensor();
+        try {
+            permissive.load();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        SoftwareSigner k = SoftwareSigner.generate();
+        HubCard slipped = HubCard.issue(k, new HubCard.Content("Workshop", "forbidden goods here", List.of(), 50.86,
+                0.57, LocalDate.of(2026, 12, 1), false, null, null), permissive, T);
+        Check.isFalse(hub.accept(slipped.encode(), T), "the hub's own TinyCensor keeps it out of the replica");
+        Check.isTrue(HubDirectory.forDevice(roots, n.scheme).acceptFromHub(slipped.encode(), T),
+                "a device trusts its hub's screening: this is the cost of screening only on hubs");
     }
 
     // --- skills -----------------------------------------------------------------
